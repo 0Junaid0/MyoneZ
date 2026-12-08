@@ -1,10 +1,81 @@
 const API = "/api/v1";
-const state = { user: null, contacts: [], touchpoints: [], analytics: null, drafts: [], draft: null, emailAccount: null };
-const $ = (selector, root = document) => root.querySelector(selector);
-const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const PREFS_KEY = "myonez_web_prefs_v1";
+
+const AVATAR_TINTS = [
+  { bg: "#DCFCE7", fg: "#166534" },
+  { bg: "#FFEDD5", fg: "#9A3412" },
+  { bg: "#EDE9FE", fg: "#5B21B6" },
+  { bg: "#FEF3C7", fg: "#92400E" },
+  { bg: "#FCE7F3", fg: "#9D174D" },
+  { bg: "#CFFAFE", fg: "#155E75" },
+  { bg: "#F1F5F9", fg: "#475569" },
+];
+
+const CHANNELS = [
+  { id: "whatsapp", label: "WhatsApp", desc: "Opens your WhatsApp", cls: "wa-ico", icon: "💬" },
+  { id: "telegram", label: "Telegram", desc: "Opens Telegram with your message ready", cls: "tg-ico", icon: "✈" },
+  { id: "phone", label: "SMS", desc: "Opens your phone's SMS app", cls: "sms-ico", icon: "✉" },
+  { id: "email", label: "Gmail", desc: "Opens your mail app with the message ready", cls: "gm-ico", icon: "M" },
+  { id: "messenger", label: "Messenger", desc: "Copies the message, then opens the chat", cls: "ms-ico", icon: "⚡" },
+];
+
+const CHANNEL_LABEL = Object.fromEntries(CHANNELS.map((c) => [c.id, c.label]));
+
+const state = {
+  user: null,
+  contacts: [],
+  touchpoints: [],
+  analytics: null,
+  drafts: [],
+  notifications: [],
+  emailAccount: null,
+  activeView: "overview",
+  contactRel: "all",
+  draftTab: "review",
+  authMode: "login",
+  otpChallenge: null,
+  otpPayloadCache: null,
+  forgotChallenge: null,
+  editingContactId: null,
+  detailContactId: null,
+  activeDraft: null,
+  activeSendMessageId: null,
+  activeSendUrl: "",
+  reschedulePointId: null,
+  rhythmContactId: null,
+  interactionContactId: null,
+  interactionTouchpointId: null,
+  prefs: loadPrefs(),
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 let sessionExpired = false;
 let refreshPromise = null;
+let dueTimer = null;
+
+function loadPrefs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
+    return {
+      defaultChannel: raw.defaultChannel || "whatsapp",
+      defaultTone: raw.defaultTone || "warm",
+      defaultLength: raw.defaultLength || "medium",
+      defaultRhythm: Number(raw.defaultRhythm) || 30,
+    };
+  } catch {
+    return { defaultChannel: "whatsapp", defaultTone: "warm", defaultLength: "medium", defaultRhythm: 30 };
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function cookie(name) {
   const prefix = `${name}=`;
@@ -17,22 +88,123 @@ function errorMessage(data) {
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) return detail.map((item) => item?.message || String(item)).join(" ");
   if (detail && typeof detail === "object") {
-    if (typeof detail.detail === "string") {
-      const extra = Array.isArray(detail.messages)
-        ? detail.messages.map((item) => item.message).filter(Boolean).join(" ")
-        : "";
-      return extra ? `${detail.detail} ${extra}` : detail.detail;
-    }
-    return Object.values(detail).flat().map((item) => item?.message || item).filter((item) => typeof item === "string").join(" ");
+    if (typeof detail.detail === "string") return detail.detail;
+    return Object.values(detail)
+      .flat()
+      .map((item) => item?.message || item)
+      .filter((item) => typeof item === "string")
+      .join(" ");
   }
   return "";
 }
 
+function escapeHTML(value = "") {
+  return String(value).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+}
+
+function initials(name = "?") {
+  return String(name).trim().split(/\s+/).slice(0, 2).map((p) => p[0] || "").join("").toUpperCase() || "?";
+}
+
+function tintFor(name = "") {
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return AVATAR_TINTS[hash % AVATAR_TINTS.length];
+}
+
+function avatarHTML(name, photo, extraClass = "") {
+  if (photo) return `<span class="avatar ${extraClass}"><img src="${escapeHTML(photo)}" alt=""></span>`;
+  const t = tintFor(name);
+  return `<span class="avatar ${extraClass}" style="background:${t.bg};color:${t.fg}">${escapeHTML(initials(name))}</span>`;
+}
+
+function paintAvatar(el, name, photo) {
+  if (!el) return;
+  if (photo) {
+    el.style.background = "";
+    el.style.color = "";
+    el.innerHTML = `<img src="${escapeHTML(photo)}" alt="">`;
+  } else {
+    const t = tintFor(name);
+    el.style.background = t.bg;
+    el.style.color = t.fg;
+    el.textContent = initials(name);
+  }
+}
+
+function daysSince(iso) {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime();
+  if (Number.isNaN(ms)) return null;
+  return Math.max(0, Math.floor((Date.now() - ms) / 86400000));
+}
+
+function computeHealth(days, intervalDays) {
+  if (days === null) return 0;
+  const interval = intervalDays && intervalDays > 0 ? intervalDays : 30;
+  return Math.max(0, Math.min(100, Math.round(100 * (1 - days / (interval * 2)))));
+}
+
+function healthColor(score) {
+  if (score >= 70) return "#15803D";
+  if (score >= 40) return "#D97706";
+  return "#DC2626";
+}
+
+function healthRingHTML(score, size = 44, stroke = 4, darkBg = false) {
+  const r = (size - stroke) / 2;
+  const circ = 2 * Math.PI * r;
+  const offset = circ * (1 - Math.max(0, Math.min(100, score)) / 100);
+  const color = darkBg ? (score >= 70 ? "#4ADE80" : score >= 40 ? "#60A5FA" : "#F87171") : healthColor(score);
+  const track = darkBg ? "rgba(255,255,255,0.18)" : "#E2E8F0";
+  const label = darkBg
+    ? `<strong style="font-size:15px;color:#fff">${score}%</strong><small style="color:#C7D2E3">health</small>`
+    : `<strong style="font-size:12px;color:#0F172A">${score}</strong>`;
+  return `
+    <div class="health-ring" style="width:${size}px;height:${size}px">
+      <svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
+        <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${track}" stroke-width="${stroke}"/>
+        <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="${stroke}"
+          stroke-dasharray="${circ.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" stroke-linecap="round"/>
+      </svg>
+      <div class="health-ring-label">${label}</div>
+    </div>`;
+}
+
+function duePill(dueIso) {
+  if (!dueIso) return { text: "Scheduled", cls: "upcoming" };
+  const diffDays = Math.floor((new Date(dueIso).getTime() - Date.now()) / 86400000);
+  if (diffDays < 0) {
+    const late = Math.abs(diffDays);
+    return { text: `${late} ${late === 1 ? "day" : "days"} late`, cls: "overdue" };
+  }
+  if (diffDays === 0) return { text: "Due today", cls: "today" };
+  if (diffDays === 1) return { text: "Tomorrow", cls: "upcoming" };
+  return { text: `In ${diffDays} days`, cls: "upcoming" };
+}
+
+function lastContactText(iso) {
+  const d = daysSince(iso);
+  if (d === null) return "Never contacted";
+  if (d === 0) return "Today";
+  if (d === 1) return "Yesterday";
+  return `${d} days ago`;
+}
+
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove("show"), 2800);
+}
+
+/* ======================== API CLIENT ======================== */
 function endSession() {
   sessionExpired = true;
-  if (startDueSending.timer) {
-    clearInterval(startDueSending.timer);
-    startDueSending.timer = null;
+  if (dueTimer) {
+    clearInterval(dueTimer);
+    dueTimer = null;
   }
   closeModal();
   showAuth();
@@ -56,72 +228,16 @@ async function api(path, options = {}, retry = true) {
   const headers = { ...(options.headers || {}) };
   if (options.body && !(options.body instanceof FormData)) headers["Content-Type"] = "application/json";
   if (!["GET", "HEAD"].includes(options.method || "GET")) headers["X-CSRFToken"] = cookie("csrftoken");
-  const response = await fetch(`${API}${path}`, { credentials: "same-origin", ...options, headers });
-  if (response.status === 401 && retry) {
+  const res = await fetch(`${API}${path}`, { credentials: "same-origin", ...options, headers });
+  if (res.status === 401 && retry) {
     const refreshed = await refreshSession();
     if (refreshed.ok) return api(path, options, false);
     endSession();
     throw new Error("Your session expired. Sign in again.");
   }
-  const data = response.status === 204 ? null : await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(errorMessage(data) || `Request failed (${response.status})`);
+  const data = res.status === 204 ? null : await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(errorMessage(data) || `Request failed (${res.status})`);
   return data;
-}
-
-function escapeHTML(value = "") {
-  return String(value).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
-}
-
-function avatarMarkup(name, photo) {
-  if (photo) return `<span class="avatar"><img src="${escapeHTML(photo)}" alt=""></span>`;
-  return `<span class="avatar">${initials(name)}</span>`;
-}
-
-function paintAvatar(node, name, photo) {
-  if (!node) return;
-  if (photo) node.innerHTML = `<img src="${escapeHTML(photo)}" alt="">`;
-  else node.textContent = initials(name);
-}
-
-function initials(name = "?") {
-  return name.split(/\s+/).slice(0, 2).map((part) => part[0]).join("").toUpperCase();
-}
-
-function friendlyDate(value) {
-  if (!value) return "Not yet";
-  const date = new Date(value);
-  const diff = Math.ceil((date - new Date()) / 86400000);
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Tomorrow";
-  if (diff < 0) return `${Math.abs(diff)}d overdue`;
-  if (diff < 8) return `In ${diff} days`;
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
-function toast(message) {
-  const node = $("#toast");
-  node.textContent = message;
-  node.classList.add("show");
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => node.classList.remove("show"), 2800);
-}
-
-function showAuth() {
-  $("#auth-screen").classList.remove("hidden");
-  $("#app-shell").classList.add("hidden");
-  resetOtpStep();
-}
-
-function showApp() {
-  sessionExpired = false;
-  $("#auth-screen").classList.add("hidden");
-  $("#app-shell").classList.remove("hidden");
-  $("#user-name").textContent = state.user.name;
-  $("#user-email").textContent = state.user.email;
-  paintAvatar($("#user-avatar"), state.user.name, state.user.photo);
-  paintAvatar($("#settings-avatar"), state.user.name, state.user.photo);
-  applyHeading("overview");
-  startDueSending();
 }
 
 async function listAll(path) {
@@ -131,1213 +247,1480 @@ async function listAll(path) {
     const page = await api(next);
     items.push(...(page.results || []));
     if (!page.next) break;
-    const url = new URL(page.next, location.origin);
-    next = `${url.pathname.replace(/^\/api\/v1/, "")}${url.search}`;
+    const u = new URL(page.next, location.origin);
+    next = `${u.pathname.replace(/^\/api\/v1/, "")}${u.search}`;
   }
   return items;
 }
 
+/* ======================== AUTH FLOW ======================== */
+function showAuthView(which) {
+  $("#auth-main-view").classList.toggle("hidden", which !== "main");
+  $("#auth-otp-view").classList.toggle("hidden", which !== "otp");
+  $("#auth-forgot-view").classList.toggle("hidden", which !== "forgot");
+  $("#auth-error").textContent = "";
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  const isSignup = mode === "signup";
+  $("#auth-title").textContent = isSignup ? "Create your account" : "Log in";
+  $("#auth-subtitle").textContent = isSignup
+    ? "It takes less than a minute."
+    : "Welcome back. Your contacts and memories stay private.";
+  $("#signup-names").classList.toggle("hidden", !isSignup);
+  $("#confirm-password-field").classList.toggle("hidden", !isSignup);
+  $("#terms-row").classList.toggle("hidden", !isSignup);
+  $("#forgot-row").classList.toggle("hidden", isSignup);
+  $("#auth-submit-label").textContent = isSignup ? "Create account" : "Log in";
+  $("#auth-switch-prefix").textContent = isSignup ? "Already have an account?" : "New here?";
+  $("#auth-switch").textContent = isSignup ? "Log in" : "Sign up";
+  $("#auth-password").placeholder = isSignup ? "At least 10 characters" : "Your password";
+  $("#auth-error").textContent = "";
+}
+
+function showAuth() {
+  $("#auth-screen").classList.remove("hidden");
+  $("#app-shell").classList.add("hidden");
+  showAuthView("main");
+  setAuthMode("login");
+}
+
+function showApp() {
+  sessionExpired = false;
+  $("#auth-screen").classList.add("hidden");
+  $("#app-shell").classList.remove("hidden");
+  paintUserChrome();
+  switchView(state.activeView || "overview");
+  startDuePolling();
+}
+
+function paintUserChrome() {
+  if (!state.user) return;
+  $("#user-name").textContent = state.user.name;
+  $("#user-email").textContent = state.user.email;
+  $("#settings-name-display").textContent = state.user.name;
+  $("#settings-email-display").textContent = state.user.email;
+  $("#profile-name").value = state.user.name || "";
+  $("#profile-timezone").value = state.user.timezone || "UTC";
+  paintAvatar($("#user-avatar"), state.user.name, state.user.photo);
+  paintAvatar($("#settings-avatar"), state.user.name, state.user.photo);
+  updateHeaderTitle();
+}
+
+function updateHeaderTitle() {
+  const now = new Date();
+  $("#today-label").textContent = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+  const h = now.getHours();
+  const greet = h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening";
+  const first = (state.user?.name || "").split(/\s+/)[0];
+  const titles = {
+    overview: first ? `${greet}, ${first}` : greet,
+    contacts: "Contacts",
+    drafts: "Drafts",
+    touchpoints: "Schedule",
+    email: "Settings",
+  };
+  $("#page-title").textContent = titles[state.activeView] || "MyOneZ";
+}
+
+function switchView(view) {
+  state.activeView = view;
+  $$(".view").forEach((s) => s.classList.add("hidden"));
+  const target = $(`#${view}-view`);
+  if (target) target.classList.remove("hidden");
+  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  updateHeaderTitle();
+  if (view === "email") renderSettings();
+}
+
+/* ======================== DATA LOADING ======================== */
 async function loadData() {
-  const [analytics, contacts, touchpoints, messages, emailAccount] = await Promise.all([
+  const [contacts, touchpoints, drafts, analytics, notifications] = await Promise.all([
+    listAll("/contacts/"),
+    listAll("/touchpoints/"),
+    listAll("/messages/"),
     api("/analytics/overview/"),
-    api("/contacts/?ordering=-created_at"),
-    api("/touchpoints/upcoming/?ordering=due_at"),
-    listAll("/messages/?ordering=-created_at"),
-    api("/users/me/email/"),
+    api("/notifications/").catch(() => ({ results: [] })),
   ]);
+  state.contacts = contacts;
+  state.touchpoints = touchpoints;
+  state.drafts = drafts;
   state.analytics = analytics;
-  state.contacts = contacts.results;
-  state.touchpoints = touchpoints.results;
-  state.drafts = messages.sort(compareMessages);
-  state.emailAccount = emailAccount;
-  render();
+  state.notifications = notifications.results || [];
+  renderAll();
 }
 
-function greeting() {
-  const hour = new Date().getHours();
-  const hello = hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening";
-  const name = state.user?.name?.split(" ")[0] || "";
-  return name ? `${hello}, ${name}` : hello;
+async function loadEmailAccount() {
+  try {
+    state.emailAccount = await api("/users/me/email/");
+  } catch {
+    state.emailAccount = null;
+  }
+  renderSettings();
 }
 
-function applyHeading(name) {
-  const titles = { overview: greeting(), contacts: "Contacts", drafts: "Drafts", touchpoints: "Schedule", email: "Settings" };
-  $("#page-title").textContent = titles[name] || greeting();
-  $("#today-label").textContent = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+function startDuePolling() {
+  if (dueTimer) clearInterval(dueTimer);
+  const poll = async () => {
+    try {
+      const res = await api("/messages/dispatch-due/", { method: "POST" });
+      state.notifications = res.results || [];
+      renderNotificationsChrome();
+    } catch {
+      // ignore transient errors
+    }
+  };
+  poll();
+  dueTimer = setInterval(poll, 20000);
 }
 
-function render() {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const week = new Date(today);
-  week.setDate(week.getDate() + 7);
+/* ======================== RENDERERS ======================== */
+function renderAll() {
+  renderHome();
+  renderContacts();
+  renderDrafts();
+  renderSchedule();
+  renderSettings();
+  renderNotificationsChrome();
+}
+
+function renderNotificationsChrome() {
+  const unread = state.notifications.filter((n) => !n.opened_at);
+  const badge = $("#notif-badge");
+  badge.textContent = String(unread.length);
+  badge.classList.toggle("hidden", unread.length === 0);
+
+  const dueWrap = $("#due-sends");
+  if (!unread.length) {
+    dueWrap.innerHTML = "";
+    return;
+  }
+  const top = unread[0];
+  dueWrap.innerHTML = `
+    <div class="due-banner">
+      <div>
+        <strong>${escapeHTML(top.title)}</strong>
+        <small>${escapeHTML(top.body)}</small>
+      </div>
+      <button class="button secondary small-btn" type="button" data-open-notif="${escapeHTML(top.id)}">Open</button>
+    </div>`;
+}
+
+function contactHealth(contact) {
+  const interval = contact.schedule?.interval_min_days || state.prefs.defaultRhythm;
+  return computeHealth(daysSince(contact.last_contacted_at), interval);
+}
+
+function renderHome() {
+  const waiting = state.drafts.filter((m) => m.status === "draft" || m.status === "queued");
+  const activePoints = state.touchpoints.filter((t) => ["upcoming", "overdue", "snoozed"].includes(t.status));
+  const now = Date.now();
+  const endToday = new Date();
+  endToday.setHours(23, 59, 59, 999);
+  const endWeek = now + 7 * 86400000;
+
   let dueToday = 0;
   let overdue = 0;
-  let later = 0;
-  state.touchpoints.forEach((item) => {
-    const due = new Date(item.due_at);
-    if (item.status === "overdue" || due < today) overdue += 1;
-    else if (due < new Date(today.getTime() + 86400000)) dueToday += 1;
-    else if (due < week) later += 1;
-  });
-  const waiting = state.drafts.filter((item) => draftTabOf(item) === "review").length;
-  $("#stats-grid").innerHTML = [
-    ["Due today", dueToday],
-    ["Overdue", overdue],
-    ["Later this week", later],
-  ].map(([label, value]) => `<article class="stat"><span>${label}</span><strong>${value}</strong></article>`).join("");
-  $("#hero-drafts").textContent = waiting
-    ? `${waiting} ${waiting === 1 ? "draft is" : "drafts are"} waiting`
-    : "No drafts waiting";
-  $("#hero-copy").textContent = overdue
-    ? `${overdue} ${overdue === 1 ? "check-in is" : "check-ins are"} overdue.`
-    : "Nothing overdue.";
-
-  $("#upcoming-list").innerHTML = state.touchpoints.slice(0, 4).map(touchpointRow).join("") ||
-    `<div class="empty">No touchpoints yet. Add a schedule to someone.</div>`;
-  renderContacts();
-  $("#touchpoints-list").innerHTML = state.touchpoints.map((item) => {
-    const contact = state.contacts.find((person) => person.id === item.contact_id);
-    return `<article class="timeline-row">
-      <span class="date-chip">${friendlyDate(item.due_at)}</span>
-      <div><h3>${escapeHTML(contact?.name || "Contact")}</h3><p>${escapeHTML(touchpointWhy(item))}</p></div>
-      <div class="draft-actions">
-        <button class="button secondary" type="button" data-edit-schedule="${item.id}">Edit time</button>
-        <button class="button secondary" type="button" data-draft-contact="${item.contact_id}">Draft message</button>
-        <button class="text-button danger" type="button" data-delete-touchpoint="${item.id}">Delete</button>
-      </div>
-    </article>`;
-  }).join("") || `<div class="empty">Nothing scheduled yet.</div>`;
-  renderDrafts();
-  fillEmailForm();
-}
-
-function fillEmailForm() {
-  const account = state.emailAccount;
-  if (!account) return;
-  const form = $("#email-form");
-  form.elements.from_email.value = account.from_email || "";
-  form.elements.host.value = account.host || "";
-  form.elements.port.value = account.port || 587;
-  form.elements.username.value = account.username || "";
-  form.elements.security.value = account.security || "tls";
-  form.elements.password.value = "";
-  form.elements.password.placeholder = account.password_set ? "Saved — leave blank to keep it" : "App password";
-}
-
-const purposeLabels = {
-  check_in: "Check in",
-  reconnect: "Reconnect",
-  birthday: "Birthday",
-  congratulations: "Congratulations",
-  gratitude: "Gratitude",
-  custom: "Custom",
-};
-
-const messageRank = { queued: 0, approved: 1, draft: 2, failed: 3, sent: 4, delivered: 4, cancelled: 5 };
-
-function compareMessages(left, right) {
-  const rank = (messageRank[left.status] ?? 6) - (messageRank[right.status] ?? 6);
-  if (rank) return rank;
-  const leftTime = left.scheduled_for || left.created_at;
-  const rightTime = right.scheduled_for || right.created_at;
-  if (left.status === "approved" || left.status === "queued") {
-    return new Date(leftTime) - new Date(rightTime);
+  let laterWeek = 0;
+  for (const tp of activePoints) {
+    const ms = new Date(tp.due_at).getTime();
+    if (ms < now) overdue += 1;
+    else if (ms <= endToday.getTime()) dueToday += 1;
+    else if (ms <= endWeek) laterWeek += 1;
   }
-  return new Date(rightTime) - new Date(leftTime);
-}
 
-function messageStatusLine(item) {
-  const purpose = purposeLabels[item.purpose] || item.purpose;
-  const channel = channelLabels[item.channel] || "";
-  const via = channel ? ` · ${channel}` : "";
-  if (item.status === "approved" && item.scheduled_for) {
-    return `${purpose} · Approved${via} · notifies you ${scheduleLabel(item.scheduled_for)}`;
-  }
-  if (item.status === "queued") return `${purpose} · Overdue${via} · not sent yet`;
-  if (item.status === "sent" || item.status === "delivered") return `${purpose} · Sent${via}`;
-  if (item.status === "failed") return `${purpose} · Could not be prepared`;
-  if (item.status === "cancelled") return `${purpose} · Cancelled`;
-  return `${purpose} · Draft`;
-}
+  // Hero card
+  $("#hero-drafts").textContent =
+    waiting.length === 0
+      ? "No drafts waiting"
+      : `${waiting.length} ${waiting.length === 1 ? "draft is" : "drafts are"} waiting`;
 
-function draftActions(item) {
-  const buttons = [];
-  if (item.status === "queued" || item.status === "approved") {
-    buttons.push(`<button class="button secondary" type="button" data-view-message="${item.id}">${item.status === "queued" ? "Open" : "View"}</button>`);
-  }
-  if (["draft", "approved", "failed"].includes(item.status)) {
-    buttons.push(`<button class="button secondary" type="button" data-edit-draft="${item.id}">Edit</button>`);
-  }
-  buttons.push(`<button class="text-button danger" type="button" data-delete-draft="${item.id}">Delete</button>`);
-  return buttons.join("");
-}
+  const firstOverdue = activePoints.find((t) => new Date(t.due_at).getTime() < now);
+  $("#hero-copy").textContent =
+    overdue > 0 && firstOverdue
+      ? `${overdue} overdue — start with ${firstOverdue.contact_name || "your contact"}.`
+      : dueToday > 0
+      ? `${dueToday} check-in due today.`
+      : "Everyone is up to date.";
 
-function messageBucket(item) {
-  if (["sent", "delivered", "cancelled"].includes(item.status)) return "sent";
-  const when = item.scheduled_for ? new Date(item.scheduled_for) : null;
-  if (item.status === "queued" || item.status === "failed" || (when && when.getTime() <= Date.now())) return "overdue";
-  return "scheduled";
-}
+  const activeContacts = state.contacts.filter((c) => c.status === "active");
+  const avgHealth = activeContacts.length
+    ? Math.round(activeContacts.reduce((acc, c) => acc + contactHealth(c), 0) / activeContacts.length)
+    : 100;
+  $("#hero-health-ring").innerHTML = healthRingHTML(avgHealth, 66, 5, true);
 
-function messageTime(item) {
-  return new Date(item.scheduled_for || item.updated_at || item.created_at);
-}
+  // Drafts tab badge
+  const navBadge = $("#drafts-nav-badge");
+  navBadge.textContent = String(waiting.length);
+  navBadge.classList.toggle("hidden", waiting.length === 0);
 
-function draftRow(item) {
-  const person = state.contacts.find((contact) => contact.id === item.contact);
-  const when = item.scheduled_for || item.created_at;
-  return `<article class="timeline-row">
-    <span class="date-chip">${friendlyDate(when)}</span>
-    <div>
-      <h3>${escapeHTML(person?.name || "Contact")}</h3>
-      <p>${escapeHTML(messageStatusLine(item))}</p>
-      <p class="draft-preview">${escapeHTML(item.body)}</p>
-    </div>
-    <div class="draft-actions">${draftActions(item)}</div>
-  </article>`;
-}
+  // 3 Stat Cards
+  $("#stats-grid").innerHTML = `
+    <div class="stat"><strong>${dueToday}</strong><span>Due today</span></div>
+    <div class="stat"><strong class="${overdue > 0 ? "danger" : ""}">${overdue}</strong><span>Overdue</span></div>
+    <div class="stat"><strong>${laterWeek}</strong><span>Later this week</span></div>
+  `;
 
-function draftSection(title, items) {
-  const rows = items.map(draftRow).join("") || `<div class="empty">Nothing in ${title.toLowerCase()}.</div>`;
-  return `<section class="draft-section"><h3>${title} <span>${items.length}</span></h3><div class="timeline-list">${rows}</div></section>`;
-}
-
-function draftTabOf(item) {
-  if (item.status === "failed" || item.status === "cancelled") return "failed";
-  if (item.status === "sent" || item.status === "delivered") return "sent";
-  if (item.status === "approved" && item.scheduled_for && new Date(item.scheduled_for) > new Date()) return "scheduled";
-  return "review";
-}
-
-function renderDrafts() {
-  const term = $("#draft-search")?.value || "";
-  const tab = document.querySelector(".draft-tab.active")?.dataset.draftTab || "review";
-  const visible = state.drafts.filter((item) => {
-    if (draftTabOf(item) !== tab) return false;
-    if (!term.trim()) return true;
-    const person = state.contacts.find((contact) => contact.id === item.contact);
-    return person ? personHaystack(person).includes(term.trim().toLowerCase()) : false;
-  });
-  const labels = { review: "to review", scheduled: "scheduled", sent: "sent", failed: "failed" };
-  $("#drafts-list").innerHTML = visible.length
-    ? `<div class="timeline-list">${visible.map(draftRow).join("")}</div>`
-    : `<div class="empty">Nothing ${labels[tab] || "here"}.</div>`;
-}
-
-function touchpointWhy(item) {
-  const reasons = (item.reasons || []).map((text) => String(text).trim()).filter(Boolean);
-  if (!reasons.length) return `${item.status} · scheduled check-in`;
-  return `${item.status} · Why: ${reasons.join(", ")}`;
-}
-
-function touchpointRow(item) {
-  const contact = state.contacts.find((person) => person.id === item.contact_id);
-  const name = contact?.name || "Contact";
-  const reasons = (item.reasons || []).map((text) => String(text).trim()).filter(Boolean);
-  const detail = reasons.length ? `Why: ${reasons.join(", ")}` : (contact?.relationship || "relationship");
-  return `<div class="list-item">
-    ${avatarMarkup(name, contact?.photo)}
-    <div><strong>${escapeHTML(name)}</strong><small>${escapeHTML(detail)}</small></div>
-    <span class="date-chip">${friendlyDate(item.due_at)}</span>
-  </div>`;
-}
-
-function contactCard(person) {
-  return `<article class="contact-card">
-    <button data-contact="${person.id}">
-      ${avatarMarkup(person.name, person.photo)}
-      <span class="contact-copy"><h3>${escapeHTML(person.name)}</h3><p>${escapeHTML(person.relationship)}</p></span>
-      <span class="date-chip">${friendlyDate(person.last_contacted_at)}</span>
-    </button>
-    <div class="card-actions">
-      <button class="text-button" type="button" data-edit-contact="${person.id}">Edit</button>
-      <button class="text-button danger" type="button" data-delete-contact="${person.id}">Delete</button>
-    </div>
-  </article>`;
-}
-
-function personHaystack(person) {
-  return [person.name, person.email, person.phone, person.whatsapp, person.telegram, person.messenger, person.relationship]
-    .filter(Boolean)
-    .join(" ")
-    .toLowerCase();
-}
-
-function matchingPeople(term) {
-  const query = term.trim().toLowerCase();
-  if (!query) return state.contacts;
-  return state.contacts.filter((person) => personHaystack(person).includes(query));
-}
-
-function setDraftPerson(contactId) {
-  const person = state.contacts.find((item) => item.id === contactId);
-  $("#draft-contact").value = person ? person.id : "";
-  $("#draft-contact-search").value = person ? person.name : "";
-  const channel = person?.preferred_channel;
-  if (channelLabels[channel]) $("#message-channel").value = channel;
-  updateChannelHint();
-  updateDraftHeading();
-  loadDraftMemories(person ? person.id : "");
-}
-
-function updateDraftHeading() {
-  const person = state.contacts.find((item) => item.id === $("#draft-contact").value);
-  const name = person ? person.name.split(" ")[0] : "";
-  if (!$("#draft-title").dataset.editing) {
-    $("#draft-title").textContent = name ? `Message ${name}` : "Message";
-  }
-  $("#draft-subtitle").textContent = name
-    ? `What's it about? We'll write a draft from what you know about ${name}.`
-    : "What's it about? We'll write a draft from what you know.";
-}
-
-async function loadDraftMemories(contactId) {
-  const box = $("#draft-memories");
-  const button = $("#generate-message");
-  if (!contactId) {
-    box.innerHTML = "";
-    button.disabled = true;
+  // Up next list
+  const contactMap = new Map(state.contacts.map((c) => [c.id, c]));
+  const sorted = [...activePoints].sort((a, b) => new Date(a.due_at) - new Date(b.due_at)).slice(0, 6);
+  const upEl = $("#upcoming-list");
+  if (!sorted.length) {
+    upEl.innerHTML = `<div class="person-card"><div class="empty" style="width:100%">No upcoming check-ins yet. Add a contact and set a schedule.</div></div>`;
     return;
   }
-  box.innerHTML = `<p class="hint">Loading memories…</p>`;
-  try {
-    const memories = await api(`/contacts/${contactId}/memories/`);
-    const items = memories.results || [];
-    if (!items.length) {
-      box.innerHTML = `<p class="hint">No memories yet. Add some on this person's page, or pick a topic below.</p>`;
-      button.disabled = true;
-      return;
-    }
-    box.innerHTML = `<p class="memory-label">Memories to include</p><p class="hint">Select any, then generate the message. More than one can be selected.</p><div class="memory-chips">${items.map((item) => `<button type="button" class="memory-chip${item.allow_drafting ? " on" : ""}" data-draft-memory="${item.id}" aria-pressed="${item.allow_drafting ? "true" : "false"}">${escapeHTML(item.content)}</button>`).join("")}</div>`;
-    button.disabled = !box.querySelector("[aria-pressed='true']");
-  } catch (error) {
-    box.innerHTML = `<p class="hint">${escapeHTML(error.message)}</p>`;
-    button.disabled = true;
-  }
-}
-
-async function syncDraftMemories() {
-  const contactId = $("#draft-contact").value;
-  const chips = [...$("#draft-memories").querySelectorAll("[data-draft-memory]")];
-  await Promise.all(chips.map((chip) => api(`/contacts/${contactId}/memories/${chip.dataset.draftMemory}/`, {
-    method: "PATCH",
-    body: JSON.stringify({ allow_drafting: chip.getAttribute("aria-pressed") === "true" }),
-  })));
-}
-
-async function startDraft(reason, note = "") {
-  if (!$("#draft-contact").value) {
-    toast("Choose a person.");
-    renderPersonResults();
-    return;
-  }
-  const form = $("#draft-form");
-  form.elements.purpose.value = reason;
-  form.elements.custom_instruction.value = note;
-  await syncDraftMemories();
-  form.requestSubmit();
-}
-
-function renderPersonResults() {
-  const term = $("#draft-contact-search").value;
-  const selected = $("#draft-contact").value;
-  const matches = matchingPeople(term);
-  const list = $("#draft-contact-list");
-  list.innerHTML = matches.map((person) => `<button type="button" class="person-option${person.id === selected ? " selected" : ""}" data-pick-person="${person.id}">
-    <strong>${escapeHTML(person.name)}</strong>
-    <span>${escapeHTML(person.email || person.whatsapp || person.phone || person.telegram || person.messenger || person.relationship || "")}</span>
-  </button>`).join("") || `<p class="person-empty">No people found.</p>`;
-  list.classList.remove("hidden");
-}
-
-function hidePersonResults() {
-  $("#draft-contact-list").classList.add("hidden");
+  upEl.innerHTML = sorted
+    .map((tp) => {
+      const c = contactMap.get(tp.contact_id) || { id: tp.contact_id, name: tp.contact_name || "Contact", relationship: "friend" };
+      const pill = duePill(tp.due_at);
+      const score = contactHealth(c);
+      return `
+        <div class="person-card">
+          <button class="person-card-main" type="button" data-open-contact="${escapeHTML(c.id)}">
+            ${avatarHTML(c.name, c.photo)}
+            <div class="person-meta">
+              <div class="person-name-row">
+                <strong>${escapeHTML(c.name)}</strong>
+                <span class="status-pill ${pill.cls}">${escapeHTML(pill.text)}</span>
+              </div>
+              <p class="person-sub">${escapeHTML(c.relationship || "Contact")} · ${escapeHTML(lastContactText(c.last_contacted_at))}</p>
+            </div>
+          </button>
+          ${healthRingHTML(score, 42, 4, false)}
+        </div>`;
+    })
+    .join("");
 }
 
 function renderContacts() {
-  const term = $("#contact-search")?.value || "";
-  const rel = document.querySelector("[data-rel].active")?.dataset.rel || "all";
-  let contacts = matchingPeople(term);
-  if (rel !== "all") contacts = contacts.filter((person) => (person.relationship || "").toLowerCase() === rel);
-  $("#contacts-grid").innerHTML = contacts.map(contactCard).join("") ||
-    `<div class="empty">No people found.</div>`;
+  const q = ($("#contact-search").value || "").trim().toLowerCase();
+  const filtered = state.contacts.filter((c) => {
+    if (state.contactRel !== "all" && c.relationship !== state.contactRel) return false;
+    if (!q) return true;
+    return [c.name, c.email, c.phone, c.whatsapp, c.telegram, c.messenger]
+      .filter(Boolean)
+      .some((v) => v.toLowerCase().includes(q));
+  });
+  const el = $("#contacts-grid");
+  if (!filtered.length) {
+    el.innerHTML = `<div class="person-card"><div class="empty" style="width:100%">No contacts match your filter.</div></div>`;
+    return;
+  }
+  el.innerHTML = filtered
+    .map((c) => {
+      const score = contactHealth(c);
+      return `
+        <div class="person-card">
+          <button class="person-card-main" type="button" data-open-contact="${escapeHTML(c.id)}">
+            ${avatarHTML(c.name, c.photo)}
+            <div class="person-meta">
+              <div class="person-name-row"><strong>${escapeHTML(c.name)}</strong></div>
+              <p class="person-sub">${escapeHTML(c.relationship || "contact")} · ${escapeHTML(lastContactText(c.last_contacted_at))}</p>
+            </div>
+          </button>
+          <div style="display:flex;align-items:center;gap:10px">
+            ${healthRingHTML(score, 40, 4, false)}
+            <button class="button secondary small-btn" type="button" data-quick-draft="${escapeHTML(c.id)}">Draft</button>
+          </div>
+        </div>`;
+    })
+    .join("");
 }
 
-function switchView(name) {
-  $$(".view").forEach((view) => view.classList.add("hidden"));
-  $(`#${name}-view`).classList.remove("hidden");
-  $$(".nav-item").forEach((item) => item.classList.toggle("active", item.dataset.view === name));
-  applyHeading(name);
-  $(".fab")?.classList.toggle("hidden", name === "drafts");
-}
-
-function localDateTimeValue(value) {
-  const date = new Date(value);
-  const pad = (part) => String(part).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-let editingTouchpointId = null;
-let editingRhythm = null;
-
-function openRhythmEditor(button) {
-  editingRhythm = {
-    scheduleId: button.dataset.editRhythm,
-    contactId: button.dataset.rhythmContact,
+function renderDrafts() {
+  const q = ($("#draft-search").value || "").trim().toLowerCase();
+  const contactMap = new Map(state.contacts.map((c) => [c.id, c]));
+  const tabMap = {
+    review: ["draft", "queued"],
+    scheduled: ["approved"],
+    sent: ["sent", "delivered"],
+    failed: ["failed", "cancelled"],
   };
-  $("#rhythm-title").textContent = `Rhythm for ${button.dataset.rhythmName}`;
-  $("#rhythm-days").value = button.dataset.rhythmDays || "30";
-  openModal("rhythm-modal");
-}
-
-$("#rhythm-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const days = Number(new FormData(event.currentTarget).get("days"));
-  if (!Number.isInteger(days) || days < 1) {
-    toast("Choose at least 1 day.");
+  const allowed = tabMap[state.draftTab] || ["draft"];
+  const list = state.drafts.filter((m) => {
+    if (!allowed.includes(m.status)) return false;
+    if (!q) return true;
+    const c = contactMap.get(m.contact);
+    return (m.body || "").toLowerCase().includes(q) || (c?.name || "").toLowerCase().includes(q);
+  });
+  const el = $("#drafts-list");
+  if (!list.length) {
+    el.innerHTML = `<div class="draft-card"><div class="empty">No messages in this tab.</div></div>`;
     return;
   }
-  const rhythm = editingRhythm;
-  try {
-    await api(`/contacts/${rhythm.contactId}/schedules/${rhythm.scheduleId}/`, {
-      method: "PATCH",
-      body: JSON.stringify({ mode: "fixed", interval_min_days: days, interval_max_days: days }),
-    });
-    closeModal();
-    toast("Rhythm updated");
-    editingRhythm = null;
-    await loadData();
-    await showContact(rhythm.contactId);
-  } catch (error) {
-    toast(error.message);
-  }
-});
-
-function openScheduleEditor(touchpointId) {
-  const item = state.touchpoints.find((point) => point.id === touchpointId);
-  if (!item) return;
-  const person = state.contacts.find((contact) => contact.id === item.contact_id);
-  editingTouchpointId = touchpointId;
-  $("#schedule-title").textContent = person ? `When to reach ${person.name}` : "Edit schedule";
-  $("#schedule-due").min = localDateTimeValue(new Date());
-  $("#schedule-due").value = localDateTimeValue(item.due_at);
-  openModal("schedule-modal");
+  el.innerHTML = list
+    .map((m) => {
+      const c = contactMap.get(m.contact) || { name: "Contact" };
+      const ch = CHANNEL_LABEL[m.channel || c.preferred_channel] || "Message";
+      const canReview = ["draft", "approved", "queued", "failed"].includes(m.status);
+      return `
+        <article class="draft-card">
+          <div class="draft-card-top">
+            <div style="display:flex;align-items:center;gap:10px">
+              ${avatarHTML(c.name, c.photo)}
+              <div>
+                <strong>${escapeHTML(c.name)}</strong>
+                <div class="chip-meta" style="margin-top:3px">
+                  <span class="mini-tag">${escapeHTML(m.purpose.replace("_", " "))}</span>
+                  <span class="mini-tag">${escapeHTML(m.tone)}</span>
+                  <span class="mini-tag">${escapeHTML(ch)}</span>
+                  ${m.scheduled_for && m.status === "approved" ? `<span class="mini-tag">Due ${escapeHTML(new Date(m.scheduled_for).toLocaleString())}</span>` : ""}
+                </div>
+              </div>
+            </div>
+            <span class="status-pill ${m.status === "sent" ? "healthy" : m.status === "failed" ? "overdue" : "upcoming"}">${escapeHTML(m.status)}</span>
+          </div>
+          <p class="draft-card-body">${escapeHTML(m.body)}</p>
+          <div class="draft-card-foot">
+            <small class="muted">${new Date(m.created_at).toLocaleString()}</small>
+            <div style="display:flex;gap:8px">
+              ${canReview ? `<button class="button primary small-btn" type="button" data-review-draft="${escapeHTML(m.id)}">Review</button>` : ""}
+              ${["approved", "queued"].includes(m.status) ? `<button class="button secondary small-btn" type="button" data-open-send="${escapeHTML(m.id)}">Send</button>` : ""}
+              <button class="button danger small-btn" type="button" data-del-draft="${escapeHTML(m.id)}">Delete</button>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
 }
 
-$("#schedule-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const due = new Date(new FormData(event.currentTarget).get("due_at"));
-  if (Number.isNaN(due.getTime()) || due <= new Date()) {
-    toast("Choose a future time.");
+function renderSchedule() {
+  const active = state.touchpoints
+    .filter((t) => ["upcoming", "overdue", "snoozed"].includes(t.status))
+    .sort((a, b) => new Date(a.due_at) - new Date(b.due_at));
+  const el = $("#touchpoints-list");
+  if (!active.length) {
+    el.innerHTML = `<div class="schedule-card"><div class="empty">No scheduled check-ins yet. Open any contact to set a rhythm.</div></div>`;
     return;
   }
-  try {
-    await api(`/touchpoints/${editingTouchpointId}/reschedule/`, {
-      method: "PATCH",
-      body: JSON.stringify({ due_at: due.toISOString() }),
-    });
-    closeModal();
-    toast("Schedule updated");
-    editingTouchpointId = null;
-    await loadData();
-  } catch (error) {
-    toast(error.message);
-  }
-});
+  const now = Date.now();
+  const endToday = new Date();
+  endToday.setHours(23, 59, 59, 999);
+  const endWeek = now + 7 * 86400000;
 
+  const groups = { Overdue: [], Today: [], "This week": [], Later: [] };
+  for (const tp of active) {
+    const ms = new Date(tp.due_at).getTime();
+    if (ms < now) groups.Overdue.push(tp);
+    else if (ms <= endToday.getTime()) groups.Today.push(tp);
+    else if (ms <= endWeek) groups["This week"].push(tp);
+    else groups.Later.push(tp);
+  }
+  const contactMap = new Map(state.contacts.map((c) => [c.id, c]));
+
+  el.innerHTML = Object.entries(groups)
+    .filter(([, arr]) => arr.length > 0)
+    .map(
+      ([label, arr]) => `
+      <h4 class="schedule-group-title">${label} (${arr.length})</h4>
+      ${arr
+        .map((tp) => {
+          const c = contactMap.get(tp.contact_id) || { id: tp.contact_id, name: tp.contact_name || "Contact" };
+          const pill = duePill(tp.due_at);
+          return `
+            <div class="schedule-card">
+              <div class="draft-card-top">
+                <div style="display:flex;align-items:center;gap:12px">
+                  ${avatarHTML(c.name, c.photo)}
+                  <div>
+                    <strong>${escapeHTML(c.name)}</strong>
+                    <div style="margin-top:3px"><span class="status-pill ${pill.cls}">${escapeHTML(pill.text)}</span> <small class="muted">${new Date(tp.due_at).toLocaleString()}</small></div>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button class="button primary small-btn" type="button" data-quick-draft="${escapeHTML(c.id)}">Draft</button>
+                  <button class="button secondary small-btn" type="button" data-log-tp="${escapeHTML(tp.id)}" data-tp-contact="${escapeHTML(c.id)}">Log talk</button>
+                  <button class="button secondary small-btn" type="button" data-move-tp="${escapeHTML(tp.id)}" data-tp-due="${escapeHTML(tp.due_at)}">Move</button>
+                  <button class="button secondary small-btn" type="button" data-snooze-tp="${escapeHTML(tp.id)}">Snooze 1d</button>
+                  <button class="text-button" type="button" data-skip-tp="${escapeHTML(tp.id)}">Skip</button>
+                </div>
+              </div>
+            </div>`;
+        })
+        .join("")}`
+    )
+    .join("");
+}
+
+function renderSettings() {
+  // Channel list matching mobile Settings.tsx
+  $("#channel-settings-list").innerHTML = CHANNELS.map(
+    (ch) => `
+    <button class="settings-row-btn" type="button" data-set-default-channel="${ch.id}">
+      <span class="channel-icon ${ch.cls}">${ch.icon}</span>
+      <span class="settings-row-copy">
+        <strong>${ch.label}</strong>
+        <small>${ch.desc}</small>
+      </span>
+      ${state.prefs.defaultChannel === ch.id ? `<span class="default-badge">Default</span>` : ""}
+      <span class="chev">›</span>
+    </button>`
+  ).join("");
+
+  // Email summary
+  if (state.emailAccount?.from_email) {
+    $("#email-summary-text").textContent = `${state.emailAccount.from_email} (${state.emailAccount.host || "SMTP"})`;
+    $("#mail-from").value = state.emailAccount.from_email || "";
+    $("#mail-host").value = state.emailAccount.host || "smtp.gmail.com";
+    $("#mail-port").value = state.emailAccount.port || 587;
+    $("#mail-username").value = state.emailAccount.username || "";
+    $("#mail-security").value = state.emailAccount.security || "tls";
+  }
+
+  // Defaults chips
+  $$("[data-def-tone]").forEach((b) => b.classList.toggle("active", b.dataset.defTone === state.prefs.defaultTone));
+  $$("[data-def-length]").forEach((b) => b.classList.toggle("active", b.dataset.defLength === state.prefs.defaultLength));
+  $$("[data-def-rhythm]").forEach((b) => b.classList.toggle("active", Number(b.dataset.defRhythm) === state.prefs.defaultRhythm));
+}
+
+/* ======================== MODALS ======================== */
 function openModal(id) {
   $("#modal-backdrop").classList.remove("hidden");
-  $$(".modal").forEach((modal) => modal.classList.add("hidden"));
+  $$(".modal").forEach((m) => m.classList.add("hidden"));
   $(`#${id}`).classList.remove("hidden");
 }
 
 function closeModal() {
   $("#modal-backdrop").classList.add("hidden");
-  $$(".modal").forEach((modal) => modal.classList.add("hidden"));
+  $$(".modal").forEach((m) => m.classList.add("hidden"));
 }
 
-function memoryChoices(memories, contactId) {
-  if (!memories.length) return "<p>No memories yet.</p>";
-  const choices = memories.map((item) => `<label class="memory-choice">
-    <input type="checkbox" data-memory-toggle="${item.id}" data-memory-contact="${contactId}"${item.allow_drafting ? " checked" : ""}>
-    <span>${escapeHTML(item.content)}</span>
-  </label>`).join("");
-  return `<div class="memory-list">${choices}</div><p class="hint">Select any memories to include in a draft. More than one can be selected.</p>`;
-}
-
-async function showContact(id) {
-  const person = state.contacts.find((item) => item.id === id);
-  if (!person) return;
+/* ======================== CONTACT DETAIL ======================== */
+async function openContactDetail(contactId) {
+  state.detailContactId = contactId;
+  const c = state.contacts.find((x) => x.id === contactId);
+  if (!c) return;
   openModal("detail-modal");
-  $("#contact-detail").innerHTML = `<div class="empty">Loading ${escapeHTML(person.name)}…</div>`;
-  try {
-    const [memories, interactions, schedules] = await Promise.all([
-      api(`/contacts/${id}/memories/`),
-      api(`/contacts/${id}/interactions/`),
-      api(`/contacts/${id}/schedules/`),
-    ]);
-    const schedule = schedules.results[0];
-    const nextCheckIn = state.touchpoints.find((item) => item.contact_id === id);
-    $("#contact-detail").innerHTML = `
-      <header class="detail-header">
-        ${avatarMarkup(person.name, person.photo).replace('class="avatar"', 'class="avatar large"')}
-        <div>
-          <h2>${escapeHTML(person.name)}</h2>
-          <span class="muted">${escapeHTML(person.relationship)} · ${escapeHTML(person.email || person.whatsapp || "No contact details")}</span>
-          <label class="text-button photo-picker">${person.photo ? "Change photo" : "Add photo"}
-            <input type="file" accept="image/jpeg,image/png,image/webp" data-contact-photo="${id}">
-          </label>
+  $("#contact-detail").innerHTML = `<div class="empty">Loading details...</div>`;
+
+  const [memories, interactions, schedules] = await Promise.all([
+    listAll(`/contacts/${contactId}/memories/`),
+    listAll(`/contacts/${contactId}/interactions/`),
+    listAll(`/contacts/${contactId}/schedules/`),
+  ]);
+  const sched = schedules[0] || null;
+  const score = computeHealth(daysSince(c.last_contacted_at), sched?.interval_min_days || state.prefs.defaultRhythm);
+
+  $("#contact-detail").innerHTML = `
+    <div class="detail-header">
+      ${avatarHTML(c.name, c.photo, "large")}
+      <div style="flex:1">
+        <h2 style="margin:0 0 4px">${escapeHTML(c.name)}</h2>
+        <div class="chip-meta">
+          <span class="mini-tag">${escapeHTML(c.relationship)}</span>
+          ${c.preferred_channel ? `<span class="mini-tag">${escapeHTML(CHANNEL_LABEL[c.preferred_channel] || c.preferred_channel)}</span>` : ""}
+          <span class="mini-tag">Last: ${escapeHTML(lastContactText(c.last_contacted_at))}</span>
         </div>
-      </header>
-      <div class="detail-tabs">
-        <section class="detail-block"><h4>Memories</h4>
-          ${memoryChoices(memories.results, id)}
-          <form class="quick-form" data-memory-form="${id}"><input name="content" placeholder="Add a useful detail" required><button>＋</button></form>
-        </section>
-        <section class="detail-block"><h4>Interactions</h4>
-          <div>${interactions.results.slice(0, 4).map((item) => `<p>• ${escapeHTML(item.kind)} · ${friendlyDate(item.occurred_at)}</p>`).join("") || "<p>No interactions yet.</p>"}</div>
-          <form class="quick-form" data-interaction-form="${id}"><select name="kind"><option value="message">Message</option><option value="call">Call</option><option value="in_person">In person</option></select><button>＋</button></form>
-        </section>
-        <section class="detail-block"><h4>Outreach rhythm</h4>
-          ${schedule ? `<p>Every ${schedule.interval_min_days}${schedule.mode === "randomized" ? `–${schedule.interval_max_days}` : ""} days</p><p>Next: ${friendlyDate(schedule.next_due_at)}</p><div class="rhythm-actions"><button class="button secondary" type="button" data-edit-rhythm="${schedule.id}" data-rhythm-contact="${id}" data-rhythm-days="${schedule.interval_min_days}" data-rhythm-name="${escapeHTML(person.name)}">Edit rhythm</button>${nextCheckIn ? `<button class="button secondary" type="button" data-edit-schedule="${nextCheckIn.id}">Edit time</button>` : ""}</div>` :
-          `<p>No schedule yet.</p><form class="quick-form" data-schedule-form="${id}"><input name="days" type="number" min="1" value="30"><button>＋</button></form>`}
-        </section>
       </div>
-      <div class="button-row">
-        <button class="button danger" type="button" data-delete-contact="${id}">Delete</button>
-        <button class="button secondary" type="button" data-edit-contact="${id}">Edit</button>
-        <button class="button primary" type="button" data-draft-contact="${id}">✦ Draft a message</button>
-      </div>`;
-  } catch (error) {
-    $("#contact-detail").innerHTML = `<div class="empty">${escapeHTML(error.message)}</div>`;
-  }
-}
+      ${healthRingHTML(score, 54, 5, false)}
+    </div>
 
-let registerMode = false;
-let otpChallenge = null;
+    <div class="detail-actions">
+      <button class="button primary small-btn" type="button" data-quick-draft="${escapeHTML(c.id)}">AI Draft</button>
+      <button class="button secondary small-btn" type="button" data-quick-own="${escapeHTML(c.id)}">Write my own</button>
+      <button class="button secondary small-btn" type="button" data-open-log="${escapeHTML(c.id)}">Log a talk</button>
+      <button class="button secondary small-btn" type="button" data-open-rhythm="${escapeHTML(c.id)}">${sched ? `Every ${sched.interval_min_days}d` : "Set rhythm"}</button>
+      <button class="button secondary small-btn" type="button" data-edit-contact="${escapeHTML(c.id)}">Edit</button>
+      <button class="button danger small-btn" type="button" data-delete-contact="${escapeHTML(c.id)}">Delete</button>
+    </div>
 
-function setAuthMode() {
-  $("#name-field").classList.toggle("hidden", !registerMode);
-  $("#email-field").classList.remove("hidden");
-  $("#password-field").classList.remove("hidden");
-  $("#otp-step").classList.add("hidden");
-  $("#auth-otp").required = false;
-  $("#auth-email").required = true;
-  $("#auth-password").required = true;
-  $("#auth-title").textContent = registerMode ? "Sign up" : "Log in";
-  $("#auth-subtitle").textContent = registerMode ? "Start remembering the people who matter." : "Your relationships are private and always yours.";
-  $("#auth-submit-label").textContent = registerMode ? "Sign up" : "Log in";
-  $("#auth-switch").textContent = registerMode ? "Already have an account? Log in" : "Sign up";
-  $("#auth-password").autocomplete = registerMode ? "new-password" : "current-password";
-}
-
-function resetOtpStep() {
-  otpChallenge = null;
-  $("#auth-otp").value = "";
-  setAuthMode();
-}
-
-function showOtpStep(result) {
-  otpChallenge = result.challenge_id;
-  $("#name-field").classList.add("hidden");
-  $("#email-field").classList.add("hidden");
-  $("#password-field").classList.add("hidden");
-  $("#otp-step").classList.remove("hidden");
-  $("#auth-email").required = false;
-  $("#auth-password").required = false;
-  $("#auth-otp").required = true;
-  $("#auth-title").textContent = "Check your email";
-  $("#auth-subtitle").textContent = result.detail;
-  $("#auth-submit-label").textContent = "Verify code";
-  $("#auth-switch").textContent = "Start over";
-  $("#otp-hint").textContent = result.debug_code
-    ? `This server is not delivering mail yet. Your code is ${result.debug_code}.`
-    : "The code expires in 10 minutes.";
-  $("#auth-otp").focus();
-}
-
-$("#auth-switch").addEventListener("click", () => {
-  if (otpChallenge) {
-    resetOtpStep();
-    return;
-  }
-  registerMode = !registerMode;
-  setAuthMode();
-});
-
-$("#auth-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  $("#auth-error").textContent = "";
-  try {
-    if (otpChallenge) {
-      const code = $("#auth-otp").value.trim();
-      if (!/^\d{6}$/.test(code)) {
-        $("#auth-error").textContent = "Enter the 6-digit code from your email.";
-        return;
+    <div class="detail-section">
+      <h3>Memories (${memories.length})</h3>
+      ${
+        memories.length
+          ? memories
+              .map(
+                (m) => `
+          <div class="memory-row">
+            <div>
+              <p>${escapeHTML(m.content)}</p>
+              <small>${escapeHTML(m.category.replace("_", " "))} · ${m.allow_drafting ? "Used in AI drafts" : "Private note"}</small>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button class="button secondary small-btn" type="button" data-toggle-mem="${escapeHTML(m.id)}" data-mem-allow="${m.allow_drafting ? "0" : "1"}">${m.allow_drafting ? "Opt out" : "Use in drafts"}</button>
+              <button class="text-button danger" type="button" data-del-mem="${escapeHTML(m.id)}">Delete</button>
+            </div>
+          </div>`
+              )
+              .join("")
+          : `<p class="muted">No memories saved yet. Add details you want to remember.</p>`
       }
-      state.user = await api("/auth/verify-otp/", {
+      <form id="add-memory-form" class="memory-add-form">
+        <div class="memory-add-row">
+          <select name="category">
+            <option value="interest">Interest</option>
+            <option value="life_event">Life event</option>
+            <option value="shared_experience">Shared experience</option>
+            <option value="discussion">Discussion</option>
+            <option value="plan">Plan</option>
+            <option value="preference">Preference</option>
+            <option value="other">Other</option>
+          </select>
+          <input name="content" type="text" placeholder="Add a memory (e.g. Loves espresso, started new job)" required>
+          <button class="button primary small-btn" type="submit">Add</button>
+        </div>
+        <label class="check-row" style="margin:0"><input name="allow_drafting" type="checkbox" checked><span>Allow AI to use this memory in drafts</span></label>
+      </form>
+    </div>
+
+    <div class="detail-section">
+      <h3>Recent talks (${interactions.length})</h3>
+      ${
+        interactions.length
+          ? interactions
+              .slice(0, 8)
+              .map(
+                (it) => `
+          <div class="interaction-row">
+            <div>
+              <p><strong>${escapeHTML(it.kind.replace("_", " "))}</strong>${it.channel ? ` via ${escapeHTML(it.channel)}` : ""}${it.notes ? ` — ${escapeHTML(it.notes)}` : ""}</p>
+              <small>${new Date(it.occurred_at).toLocaleString()}</small>
+            </div>
+            <button class="text-button danger" type="button" data-del-int="${escapeHTML(it.id)}">Delete</button>
+          </div>`
+              )
+              .join("")
+          : `<p class="muted">No talks logged yet.</p>`
+      }
+    </div>
+  `;
+
+  $("#add-memory-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api(`/contacts/${contactId}/memories/`, {
         method: "POST",
-        body: JSON.stringify({ challenge_id: otpChallenge, code }),
-      }, false);
-      otpChallenge = null;
-      showApp();
-      await loadData();
-      return;
-    }
-    const form = new FormData(event.currentTarget);
-    const body = { email: form.get("email"), password: form.get("password") };
-    if (registerMode) Object.assign(body, { name: form.get("name"), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
-    const result = await api(registerMode ? "/auth/register/" : "/auth/login/", { method: "POST", body: JSON.stringify(body) }, false);
-    if (result.otp_required) {
-      showOtpStep(result);
-      return;
-    }
-    state.user = result;
-    showApp();
-    await loadData();
-  } catch (error) {
-    $("#auth-error").textContent = error.message;
-  }
-});
-
-$("#logout-button").addEventListener("click", async () => {
-  try { await api("/auth/logout/", { method: "POST" }); } catch (_) { /* Always clear UI. */ }
-  if (startDueSending.timer) {
-    clearInterval(startDueSending.timer);
-    startDueSending.timer = null;
-  }
-  state.user = null;
-  sessionExpired = false;
-  showAuth();
-});
-
-$("#add-contact-button").addEventListener("click", () => openContactForm());
-$("#user-photo").addEventListener("change", async (event) => {
-  const file = event.target.files?.[0];
-  if (!file) return;
-  const body = new FormData();
-  body.append("photo", file);
-  try {
-    state.user = await api("/users/me/", { method: "PATCH", body });
-    paintAvatar($("#user-avatar"), state.user.name, state.user.photo);
-    paintAvatar($("#settings-avatar"), state.user.name, state.user.photo);
-    toast("Photo saved");
-  } catch (error) {
-    toast(error.message);
-  }
-  event.target.value = "";
-});
-document.addEventListener("change", async (event) => {
-  const input = event.target.closest?.("[data-contact-photo]");
-  const file = input?.files?.[0];
-  if (!file) return;
-  const body = new FormData();
-  body.append("photo", file);
-  try {
-    const saved = await api(`/contacts/${input.dataset.contactPhoto}/`, { method: "PATCH", body });
-    const person = state.contacts.find((item) => item.id === saved.id);
-    if (person) person.photo = saved.photo;
-    toast("Photo saved");
-    render();
-    await showContact(saved.id);
-  } catch (error) {
-    toast(error.message);
-  }
-});
-$("#draft-button").addEventListener("click", () => openDraft());
-$$("[data-open-draft]").forEach((button) => button.addEventListener("click", () => openDraft()));
-$$("[data-draft-tab]").forEach((button) => button.addEventListener("click", () => {
-  $$(".draft-tab").forEach((tab) => tab.classList.toggle("active", tab === button));
-  renderDrafts();
-}));
-$("#mail-security").addEventListener("change", () => {
-  const port = $("#mail-port");
-  if ($("#mail-security").value === "ssl" && port.value === "587") port.value = "465";
-  if ($("#mail-security").value === "tls" && port.value === "465") port.value = "587";
-});
-$("#email-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const data = Object.fromEntries(new FormData(event.currentTarget));
-  data.port = Number(data.port);
-  if (!data.password) delete data.password;
-  try {
-    state.emailAccount = await api("/users/me/email/", { method: "PATCH", body: JSON.stringify(data) });
-    fillEmailForm();
-    toast("Sending email saved");
-  } catch (error) { toast(error.message); }
-});
-$("#email-test").addEventListener("click", async () => {
-  try {
-    await api("/users/me/email/", { method: "POST", body: "{}" });
-    toast("Test email sent to your sending address");
-  } catch (error) { toast(error.message); }
-});
-$$(".nav-item").forEach((item) => item.addEventListener("click", () => switchView(item.dataset.view)));
-$$("[data-go]").forEach((item) => item.addEventListener("click", () => switchView(item.dataset.go)));
-$$("[data-close]").forEach((item) => item.addEventListener("click", closeModal));
-$("#modal-backdrop").addEventListener("click", (event) => { if (event.target === event.currentTarget) closeModal(); });
-
-$("#contact-search").addEventListener("input", () => renderContacts());
-$$("[data-rel]").forEach((button) => button.addEventListener("click", () => {
-  $$("[data-rel]").forEach((chip) => chip.classList.toggle("active", chip === button));
-  renderContacts();
-}));
-$("#draft-search").addEventListener("input", renderDrafts);
-$("#draft-contact-search").addEventListener("focus", renderPersonResults);
-$("#draft-contact-search").addEventListener("input", () => {
-  const person = state.contacts.find((item) => item.id === $("#draft-contact").value);
-  if (!person || person.name !== $("#draft-contact-search").value) {
-    $("#draft-contact").value = "";
-    loadDraftMemories("");
-    updateDraftHeading();
-  }
-  renderPersonResults();
-});
-
-let editingContactId = null;
-
-function openContactForm(person) {
-  const form = $("#contact-form");
-  form.reset();
-  editingContactId = person?.id || null;
-  $("#contact-kicker").textContent = person ? "Keep details current" : "Grow your circle";
-  $("#contact-title").textContent = person ? "Update this person" : "Add someone important";
-  $("#contact-submit").textContent = person ? "Save changes" : "Save person";
-  if (person) {
-    ["name", "relationship", "preferred_channel", "email", "phone", "whatsapp", "telegram", "messenger", "birthday"].forEach((field) => {
-      form.elements[field].value = person[field] || "";
-    });
-  }
-  paintAvatar($("#contact-photo-preview"), person?.name || "+", person?.photo);
-  openModal("contact-modal");
-}
-
-$("#contact-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const data = Object.fromEntries(new FormData(form));
-  const photo = form.elements.photo.files[0];
-  delete data.photo;
-  data.birthday = data.birthday || null;
-  if (!editingContactId) {
-    Object.keys(data).forEach((key) => { if (!data[key]) delete data[key]; });
-  }
-  const path = editingContactId ? `/contacts/${editingContactId}/` : "/contacts/";
-  const method = editingContactId ? "PATCH" : "POST";
-  try {
-    const saved = await api(path, { method, body: JSON.stringify(data) });
-    if (photo) {
-      const body = new FormData();
-      body.append("photo", photo);
-      await api(`/contacts/${saved.id}/`, { method: "PATCH", body });
-    }
-    form.reset();
-    closeModal();
-    toast(editingContactId ? "Contact updated" : "Person added to your circle");
-    editingContactId = null;
-    await loadData();
-  } catch (error) { toast(error.message); }
-});
-
-document.addEventListener("click", async (event) => {
-  const pickedPerson = event.target.closest("[data-pick-person]");
-  if (pickedPerson) {
-    setDraftPerson(pickedPerson.dataset.pickPerson);
-    hidePersonResults();
-    return;
-  }
-  if (!event.target.closest(".person-picker")) hidePersonResults();
-  const deleteTouchpoint = event.target.closest("[data-delete-touchpoint]");
-  if (deleteTouchpoint) {
-    event.preventDefault();
-    if (deleteTouchpoint.dataset.confirm !== "yes") {
-      deleteTouchpoint.dataset.confirm = "yes";
-      deleteTouchpoint.textContent = "Confirm delete";
-      return;
-    }
-    try {
-      await api(`/touchpoints/${deleteTouchpoint.dataset.deleteTouchpoint}/`, { method: "DELETE" });
-      toast("Check-in deleted");
-      await loadData();
-    } catch (error) {
-      toast(error.message);
-    }
-    return;
-  }
-  const deleteButton = event.target.closest("[data-delete-contact]");
-  if (deleteButton) {
-    event.preventDefault();
-    const id = deleteButton.dataset.deleteContact;
-    const person = state.contacts.find((item) => item.id === id);
-    if (!person) return;
-    if (deleteButton.dataset.confirm !== "yes") {
-      deleteButton.dataset.confirm = "yes";
-      deleteButton.textContent = "Confirm delete";
-      return;
-    }
-    try {
-      await api(`/contacts/${id}/?permanent=true`, { method: "DELETE" });
-      closeModal();
-      toast(`${person.name} deleted`);
-      await loadData();
-    } catch (error) {
-      toast(error.message);
-    }
-    return;
-  }
-  const editButton = event.target.closest("[data-edit-contact]");
-  if (editButton) {
-    const person = state.contacts.find((item) => item.id === editButton.dataset.editContact);
-    if (person) openContactForm(person);
-    return;
-  }
-  const deleteDraft = event.target.closest("[data-delete-draft]");
-  if (deleteDraft) {
-    event.preventDefault();
-    if (deleteDraft.dataset.confirm !== "yes") {
-      deleteDraft.dataset.confirm = "yes";
-      deleteDraft.textContent = "Confirm delete";
-      return;
-    }
-    try {
-      await api(`/messages/${deleteDraft.dataset.deleteDraft}/`, { method: "DELETE" });
-      if (state.draft?.id === deleteDraft.dataset.deleteDraft) state.draft = null;
-      toast("Message deleted");
-      await loadData();
-    } catch (error) { toast(error.message); }
-    return;
-  }
-  const editRhythmButton = event.target.closest("[data-edit-rhythm]");
-  if (editRhythmButton) {
-    openRhythmEditor(editRhythmButton);
-    return;
-  }
-  const editScheduleButton = event.target.closest("[data-edit-schedule]");
-  if (editScheduleButton) {
-    openScheduleEditor(editScheduleButton.dataset.editSchedule);
-    return;
-  }
-  const editDraftButton = event.target.closest("[data-edit-draft]");
-  if (editDraftButton) {
-    const message = state.drafts.find((item) => item.id === editDraftButton.dataset.editDraft);
-    if (message) openSavedDraft(message);
-    return;
-  }
-  const viewMessage = event.target.closest("[data-view-message]");
-  if (viewMessage) {
-    try {
-      await openScheduledMessage(viewMessage.dataset.viewMessage);
-    } catch (error) { toast(error.message); }
-    return;
-  }
-  const contactButton = event.target.closest("[data-contact]");
-  if (contactButton) showContact(contactButton.dataset.contact);
-  const draftButton = event.target.closest("[data-draft-contact]");
-  if (draftButton) openDraft(draftButton.dataset.draftContact);
-});
-
-document.addEventListener("change", async (event) => {
-  const memoryToggle = event.target.closest("[data-memory-toggle]");
-  if (!memoryToggle) return;
-  try {
-    await api(`/contacts/${memoryToggle.dataset.memoryContact}/memories/${memoryToggle.dataset.memoryToggle}/`, {
-      method: "PATCH",
-      body: JSON.stringify({ allow_drafting: memoryToggle.checked }),
-    });
-  } catch (error) {
-    memoryToggle.checked = !memoryToggle.checked;
-    toast(error.message);
-  }
-});
-
-document.addEventListener("submit", async (event) => {
-  const memory = event.target.closest("[data-memory-form]");
-  const interaction = event.target.closest("[data-interaction-form]");
-  const schedule = event.target.closest("[data-schedule-form]");
-  if (!memory && !interaction && !schedule) return;
-  event.preventDefault();
-  try {
-    if (memory) {
-      const content = new FormData(memory).get("content");
-      await api(`/contacts/${memory.dataset.memoryForm}/memories/`, { method: "POST", body: JSON.stringify({ content, allow_drafting: true }) });
-      await showContact(memory.dataset.memoryForm);
-    }
-    if (interaction) {
-      const kind = new FormData(interaction).get("kind");
-      await api(`/contacts/${interaction.dataset.interactionForm}/interactions/`, {
-        method: "POST", body: JSON.stringify({ kind, occurred_at: new Date().toISOString() }),
+        body: JSON.stringify({
+          category: fd.get("category"),
+          content: fd.get("content"),
+          allow_drafting: fd.get("allow_drafting") === "on",
+        }),
       });
-      await loadData();
-      await showContact(interaction.dataset.interactionForm);
+      toast("Memory saved");
+      openContactDetail(contactId);
+    } catch (err) {
+      toast(err.message);
     }
-    if (schedule) {
-      const days = Number(new FormData(schedule).get("days"));
-      await api(`/contacts/${schedule.dataset.scheduleForm}/schedules/`, {
-        method: "POST", body: JSON.stringify({ mode: "fixed", interval_min_days: days, interval_max_days: days }),
-      });
-      await loadData();
-      await showContact(schedule.dataset.scheduleForm);
-    }
-    toast("Saved");
-  } catch (error) { toast(error.message); }
-});
-
-const channelLabels = {
-  whatsapp: "WhatsApp",
-  email: "Gmail",
-  telegram: "Telegram",
-  messenger: "Messenger",
-};
-const openLabels = {
-  whatsapp: "Open WhatsApp",
-  email: "Open Gmail",
-  telegram: "Open Telegram",
-  messenger: "Open Messenger",
-};
-
-function scheduleLabel(value) {
-  return new Date(value).toLocaleString(undefined, {
-    month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
   });
 }
 
-function renderDueBanner(items) {
-  $("#due-sends").innerHTML = (items || []).map((item) => `<article class="due-banner">
-    <div><strong>${escapeHTML(item.title)}</strong><p>${escapeHTML(item.body)}</p></div>
-    <button class="button primary" type="button" data-open-notice="${item.id}" data-kind="${item.kind || "message"}" data-message-id="${item.message_id || ""}" data-contact-id="${item.contact_id || ""}">Open</button>
-  </article>`).join("");
-}
-
-async function releaseDueMessages() {
-  if (!state.user) return;
-  try {
-    const result = await api("/messages/dispatch-due/", { method: "POST", body: "{}" });
-    renderDueBanner(result.results || []);
-  } catch (_) { /* The next check will try again. */ }
-}
-
-let sendSheet = null;
-
-async function openScheduledMessage(messageId) {
-  const message = state.drafts.find((item) => item.id === messageId);
-  await openSendSheet(messageId);
-  if (message?.status === "approved" && message.scheduled_for) {
-    $("#send-kicker").textContent = "Scheduled";
-    $("#send-hint").textContent = `Approved. You'll be notified on ${scheduleLabel(message.scheduled_for)} so you can send it.`;
+/* ======================== CONTACT ADD / EDIT ======================== */
+function openContactModal(contact = null) {
+  state.editingContactId = contact ? contact.id : null;
+  const f = $("#contact-form");
+  f.reset();
+  $("#contact-title").textContent = contact ? `Edit ${contact.name}` : "Add contact";
+  $("#contact-kicker").textContent = contact ? "Update profile" : "Grow your circle";
+  $("#contact-submit").textContent = contact ? "Save changes" : "Save contact";
+  if (contact) {
+    f.name.value = contact.name || "";
+    f.relationship.value = contact.relationship || "friend";
+    f.preferred_channel.value = contact.preferred_channel || "";
+    f.email.value = contact.email || "";
+    f.phone.value = contact.phone || "";
+    f.whatsapp.value = contact.whatsapp || "";
+    f.telegram.value = contact.telegram || "";
+    f.messenger.value = contact.messenger || "";
+    f.birthday.value = contact.birthday || "";
+    f.timezone.value = contact.timezone || "";
+    paintAvatar($("#contact-photo-preview"), contact.name, contact.photo);
+  } else {
+    f.preferred_channel.value = state.prefs.defaultChannel;
+    paintAvatar($("#contact-photo-preview"), "+", null);
   }
+  openModal("contact-modal");
 }
 
-async function openSendSheet(messageId, noticeId) {
-  const sheet = await api(`/messages/${messageId}/send-sheet/`);
-  sendSheet = sheet;
-  $("#send-kicker").textContent = "Ready to send";
-  $("#send-title").textContent = `${sheet.channel_label} for ${sheet.contact_name}`;
-  $("#send-hint").textContent = sheet.hint;
-  $("#send-recipient").textContent = sheet.recipient;
-  $("#send-body").textContent = sheet.body;
-  $("#send-subject").textContent = sheet.subject || "";
-  $("#send-subject-block").classList.toggle("hidden", !sheet.subject);
-  const link = $("#send-link");
-  link.classList.remove("hidden");
-  link.href = sheet.deep_link;
-  link.textContent = openLabels[sheet.channel] || "Open";
-  link.target = sheet.channel === "email" ? "_self" : "_blank";
-  $("#send-hint").textContent = `${sheet.hint} Opening this link marks the message as sent.`;
-  openModal("send-modal");
-  if (noticeId) {
-    api(`/notifications/${noticeId}/open/`, { method: "POST", body: "{}" }).then(() => releaseDueMessages()).catch(() => {});
-  }
-}
+/* ======================== PERSON PICKER HELPER ======================== */
+function setupPersonPicker(searchId, hiddenId, listId, onSelect) {
+  const searchEl = $(searchId);
+  const hiddenEl = $(hiddenId);
+  const listEl = $(listId);
 
-async function copySendText(value, button) {
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(value);
-    copied = true;
-  } catch (_) {
-    const area = document.createElement("textarea");
-    area.value = value;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.left = "-9999px";
-    document.body.appendChild(area);
-    area.select();
-    copied = document.execCommand("copy");
-    area.remove();
-  }
-  if (!copied) {
-    toast("Select the text and copy it.");
-    return;
-  }
-  const original = button.textContent;
-  button.textContent = "Copied";
-  setTimeout(() => { button.textContent = original; }, 1200);
-}
-
-$("#send-link").addEventListener("click", async (event) => {
-  if (!sendSheet?.message_id || !sendSheet.deep_link) return;
-  event.preventDefault();
-  const sheet = sendSheet;
-  try {
-    await api(`/messages/${sheet.message_id}/mark-sent/`, { method: "POST", body: "{}" });
-  } catch (error) {
-    toast(error.message);
-    return;
-  }
-  if (sheet.channel === "email") window.location.href = sheet.deep_link;
-  else window.open(sheet.deep_link, "_blank", "noopener");
-  closeModal();
-  toast("Marked as sent");
-  await loadData();
-});
-$("#copy-recipient").addEventListener("click", () => copySendText(sendSheet?.recipient || "", $("#copy-recipient")));
-$("#copy-subject").addEventListener("click", () => copySendText(sendSheet?.subject || "", $("#copy-subject")));
-$("#copy-message").addEventListener("click", () => copySendText(sendSheet?.copy_text || "", $("#copy-message")));
-
-function startDueSending() {
-  if (startDueSending.timer) return;
-  releaseDueMessages();
-  startDueSending.timer = setInterval(releaseDueMessages, 10000);
-}
-
-document.addEventListener("click", async (event) => {
-  const notice = event.target.closest("[data-open-notice]");
-  if (!notice) return;
-  try {
-    if (notice.dataset.kind === "touchpoint") {
-      await api(`/notifications/${notice.dataset.openNotice}/open/`, { method: "POST", body: "{}" });
-      releaseDueMessages();
-      const contactId = notice.dataset.contactId;
-      const existing = state.drafts.find((item) => item.contact === contactId && ["draft", "approved", "failed"].includes(item.status));
-      if (existing) openSavedDraft(existing);
-      else openDraft(contactId);
-      return;
-    }
-    await openSendSheet(notice.dataset.messageId, notice.dataset.openNotice);
-  } catch (error) {
-    toast(error.message);
-  }
-});
-
-function setDraftMode(editing) {
-  $("#draft-title").dataset.editing = editing ? "yes" : "";
-  if (editing) $("#draft-title").textContent = "Edit draft";
-  else updateDraftHeading();
-  $("#draft-submit").textContent = editing ? "Regenerate draft" : "Generate draft";
-}
-
-function draftFields() {
-  const form = $("#draft-form");
-  return {
-    contact: form.elements.contact.value,
-    purpose: form.elements.purpose.value,
-    tone: form.elements.tone.value,
-    length: form.elements.length.value,
-    custom_instruction: form.elements.custom_instruction.value,
-    channel: $("#message-channel").value,
-    body: $("#draft-body").value,
+  const render = (q = "") => {
+    const query = q.trim().toLowerCase();
+    const matches = state.contacts.filter((c) => !query || c.name.toLowerCase().includes(query) || (c.email || "").toLowerCase().includes(query));
+    listEl.innerHTML = matches.length
+      ? matches
+          .slice(0, 12)
+          .map(
+            (c) => `
+          <button type="button" class="person-option ${hiddenEl.value === c.id ? "selected" : ""}" data-pick-id="${escapeHTML(c.id)}">
+            <strong>${escapeHTML(c.name)}</strong>
+            <span>${escapeHTML(c.relationship)} ${c.email ? `· ${escapeHTML(c.email)}` : ""}</span>
+          </button>`
+          )
+          .join("")
+      : `<p class="empty" style="padding:10px">No matching contacts</p>`;
   };
+
+  searchEl.addEventListener("focus", () => {
+    render(searchEl.value);
+    listEl.classList.remove("hidden");
+  });
+  searchEl.addEventListener("input", () => {
+    render(searchEl.value);
+    listEl.classList.remove("hidden");
+  });
+  listEl.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-pick-id]");
+    if (!btn) return;
+    const c = state.contacts.find((x) => x.id === btn.dataset.pickId);
+    if (!c) return;
+    hiddenEl.value = c.id;
+    searchEl.value = c.name;
+    listEl.classList.add("hidden");
+    if (onSelect) onSelect(c);
+  });
 }
 
-function openDraft(contactId = "") {
-  closeModal();
+/* ======================== DRAFT & REVIEW DRAFT ======================== */
+function openNewDraftModal(contactId = null) {
+  state.activeDraft = null;
+  $("#draft-title").textContent = "New AI draft";
+  $("#draft-subtitle").textContent = "Pick a person and a topic to generate a message.";
+  $("#draft-compose-step").classList.remove("hidden");
+  $("#draft-review-step").classList.add("hidden");
+  $("#draft-other").value = "";
+  $("#draft-memories").innerHTML = "";
+  if (contactId) {
+    const c = state.contacts.find((x) => x.id === contactId);
+    if (c) {
+      $("#draft-contact").value = c.id;
+      $("#draft-contact-search").value = c.name;
+      loadDraftMemories(c.id);
+    }
+  } else {
+    $("#draft-contact").value = "";
+    $("#draft-contact-search").value = "";
+  }
   openModal("draft-modal");
-  $("#draft-form").reset();
-  $("#message-channel").value = "whatsapp";
-  setDraftPerson(contactId);
-  hidePersonResults();
-  $("#draft-schedule").classList.add("hidden");
-  $("#draft-result").classList.add("hidden");
-  $("#draft-send-options").classList.add("hidden");
-  $("#delete-open-draft").dataset.confirm = "";
-  $("#delete-open-draft").textContent = "Delete";
-  state.draft = null;
-  setDraftMode(false);
-  updateChannelHint();
 }
 
-function updateChannelHint() {
-  const hints = {
-    whatsapp: "You'll get a notification. It opens a page with a WhatsApp link that already contains the message.",
-    telegram: "You'll get a notification. It opens a page with a Telegram link that already contains the message.",
-    email: "You'll get a notification. The link opens your mail with the recipient and message already filled in. You send it yourself.",
-    messenger: "You'll get a notification. Copy the message, then open their Messenger chat and paste it.",
-  };
-  $("#channel-hint").textContent = hints[$("#message-channel").value] || "";
+async function loadDraftMemories(contactId) {
+  const mems = await listAll(`/contacts/${contactId}/memories/`);
+  const opted = mems.filter((m) => m.allow_drafting);
+  $("#draft-memories").innerHTML = opted.length
+    ? `<div class="chip-meta" style="margin-bottom:10px">${opted.map((m) => `<span class="mini-tag">★ ${escapeHTML(m.content.slice(0, 48))}</span>`).join("")}</div>`
+    : "";
 }
 
-$("#message-channel").addEventListener("change", updateChannelHint);
-
-$("#draft-memories").addEventListener("click", (event) => {
-  const chip = event.target.closest("[data-draft-memory]");
-  if (!chip) return;
-  const on = chip.getAttribute("aria-pressed") !== "true";
-  chip.setAttribute("aria-pressed", on ? "true" : "false");
-  chip.classList.toggle("on", on);
-  $("#generate-message").disabled = !$("#draft-memories").querySelector("[aria-pressed='true']");
-});
-
-$("#generate-message").addEventListener("click", async () => {
-  const texts = [...$("#draft-memories").querySelectorAll("[aria-pressed='true']")].map((chip) => chip.textContent.trim());
-  const lowered = texts.join(" ").toLowerCase();
-  const reason = lowered.includes("birthday") ? "birthday" : lowered.includes("anniver") ? "congratulations" : "check_in";
+async function generateNewDraft(purpose, customInstruction = "") {
+  const contactId = $("#draft-contact").value;
+  if (!contactId) return toast("Select a contact first");
   try {
-    await startDraft(reason, texts.length ? `Mention ${texts.join(", ")}.` : "");
-  } catch (error) {
-    toast(error.message);
-  }
-});
-
-$("#draft-form").addEventListener("click", async (event) => {
-  const topic = event.target.closest("[data-draft-reason]");
-  if (!topic) return;
-  try {
-    await startDraft(topic.dataset.draftReason);
-  } catch (error) {
-    toast(error.message);
-  }
-});
-
-$("#draft-other-go").addEventListener("click", async () => {
-  const note = $("#draft-other").value.trim();
-  if (!note) {
-    toast("Say what the message is about.");
-    return;
-  }
-  try {
-    await startDraft("custom", note);
-  } catch (error) {
-    toast(error.message);
-  }
-});
-
-function openSavedDraft(message) {
-  openDraft(message.contact);
-  const form = $("#draft-form");
-  form.elements.purpose.value = message.purpose;
-  form.elements.tone.value = message.tone;
-  form.elements.length.value = message.length;
-  form.elements.custom_instruction.value = message.custom_instruction || "";
-  if (channelLabels[message.channel]) $("#message-channel").value = message.channel;
-  updateChannelHint();
-  state.draft = message;
-  $("#draft-body").value = message.body;
-  $("#draft-result").classList.remove("hidden");
-  $("#draft-send-options").classList.remove("hidden");
-  setDraftMode(true);
-  if (message.scheduled_for && message.status !== "draft") {
-    const note = $("#draft-schedule");
-    note.classList.remove("hidden");
-    note.textContent = `Scheduled for ${scheduleLabel(message.scheduled_for)}. Save changes updates the text. Approve and schedule sets a new time.`;
-  }
-}
-
-$("#draft-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (!$("#draft-contact").value) {
-    toast("Choose a person.");
-    renderPersonResults();
-    return;
-  }
-  hidePersonResults();
-  const data = Object.fromEntries(new FormData(event.currentTarget));
-  delete data.channel;
-  delete data.send_in;
-  delete data.send_unit;
-  try {
-    if (state.draft) {
-      const fields = draftFields();
-      delete fields.body;
-      await api(`/messages/${state.draft.id}/`, { method: "PATCH", body: JSON.stringify(fields) });
-      state.draft = await api(`/messages/${state.draft.id}/regenerate/`, { method: "POST", body: "{}" });
-      toast("Draft updated");
-    } else {
-      state.draft = await api("/messages/generate/", { method: "POST", body: JSON.stringify(data) });
-      toast("Draft ready for your review");
-    }
-    $("#draft-body").value = state.draft.body;
-    $("#draft-result").classList.remove("hidden");
-    $("#draft-send-options").classList.remove("hidden");
-    $("#draft-schedule").classList.add("hidden");
-    setDraftMode(true);
-    await loadData();
-  } catch (error) { toast(error.message); }
-});
-
-$("#save-draft").addEventListener("click", async () => {
-  if (!state.draft) return;
-  try {
-    state.draft = await api(`/messages/${state.draft.id}/`, {
-      method: "PATCH",
-      body: JSON.stringify(draftFields()),
-    });
-    toast("Message saved");
-    await loadData();
-  } catch (error) { toast(error.message); }
-});
-
-$("#delete-open-draft").addEventListener("click", async () => {
-  if (!state.draft) return;
-  const button = $("#delete-open-draft");
-  if (button.dataset.confirm !== "yes") {
-    button.dataset.confirm = "yes";
-    button.textContent = "Confirm delete";
-    return;
-  }
-  try {
-    await api(`/messages/${state.draft.id}/`, { method: "DELETE" });
-    state.draft = null;
-    closeModal();
-    toast("Message deleted");
-    await loadData();
-  } catch (error) { toast(error.message); }
-});
-
-$("#approve-draft").addEventListener("click", async () => {
-  if (!state.draft) return;
-  try {
-    const channel = $("#message-channel").value;
-    const sendIn = Number($("#send-in").value);
-    const sendUnit = $("#send-unit").value;
-    if (!Number.isInteger(sendIn) || sendIn < 1) {
-      toast("Enter a schedule of at least 1 minute.");
-      return;
-    }
-    state.draft = await api(`/messages/${state.draft.id}/`, {
-      method: "PATCH",
+    toast("Generating draft...");
+    const msg = await api("/messages/generate/", {
+      method: "POST",
       body: JSON.stringify({
-        ...draftFields(),
-        status: "approved",
-        channel,
-        send_in: sendIn,
-        send_unit: sendUnit,
+        contact: contactId,
+        purpose,
+        tone: state.prefs.defaultTone,
+        length: state.prefs.defaultLength,
+        custom_instruction: customInstruction,
+        include_history: true,
       }),
     });
-    const note = $("#draft-schedule");
-    const personName = state.contacts.find((item) => item.id === $("#draft-contact").value)?.name || "them";
-    note.classList.remove("hidden");
-    if (state.draft.status === "failed") {
-      note.textContent = "The message could not be prepared.";
-      toast(note.textContent);
-    } else if (state.draft.status === "queued") {
-      note.textContent = `It's time to reach ${personName}. Open the notification at the top of the page.`;
-      toast("Your message is ready");
-      releaseDueMessages();
-    } else {
-      note.textContent = `Approved. You'll be notified on ${scheduleLabel(state.draft.scheduled_for)} so you can send it to ${personName}.`;
-      toast("Approved and scheduled");
-    }
     await loadData();
-  } catch (error) { toast(error.message); }
-});
+    openReviewDraftModal(msg.id);
+  } catch (err) {
+    toast(err.message);
+  }
+}
 
-(async function boot() {
+function openReviewDraftModal(draftId) {
+  const msg = state.drafts.find((m) => m.id === draftId);
+  if (!msg) return;
+  state.activeDraft = msg;
+  const c = state.contacts.find((x) => x.id === msg.contact);
+  $("#draft-title").textContent = c ? `Review draft for ${c.name}` : "Review draft";
+  $("#draft-subtitle").textContent = "Edit text, change tone/length and Regenerate, or send now.";
+  $("#draft-compose-step").classList.add("hidden");
+  $("#draft-review-step").classList.remove("hidden");
+
+  $$("#review-tone-chips .choice-chip").forEach((b) => b.classList.toggle("active", b.dataset.tone === msg.tone));
+  $$("#review-length-chips .choice-chip").forEach((b) => b.classList.toggle("active", b.dataset.length === msg.length));
+  $("#review-instruction").value = msg.custom_instruction || "";
+  $("#draft-body").value = msg.body || "";
+  $("#message-channel").value = msg.channel || c?.preferred_channel || state.prefs.defaultChannel;
+  $("#draft-schedule").classList.toggle("hidden", !msg.scheduled_for);
+  if (msg.scheduled_for) {
+    $("#draft-schedule").textContent = `Scheduled for ${new Date(msg.scheduled_for).toLocaleString()}`;
+  }
+  openModal("draft-modal");
+}
+
+function openWriteOwnModal(contactId = null) {
+  $("#write-own-form").reset();
+  $("#own-channel").value = state.prefs.defaultChannel;
+  if (contactId) {
+    const c = state.contacts.find((x) => x.id === contactId);
+    if (c) {
+      $("#own-contact").value = c.id;
+      $("#own-contact-search").value = c.name;
+      if (c.preferred_channel) $("#own-channel").value = c.preferred_channel;
+    }
+  }
+  openModal("write-own-modal");
+}
+
+async function openSendSheet(messageId, overrideChannel = null) {
+  const msg = state.drafts.find((m) => m.id === messageId);
+  if (!msg) return;
+  try {
+    let current = msg;
+    const channel = overrideChannel || msg.channel || state.prefs.defaultChannel;
+    if (current.status === "draft" || current.status === "failed") {
+      current = await api(`/messages/${messageId}/`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          body: current.body,
+          status: "approved",
+          channel,
+          send_in: 1,
+          send_unit: "minutes",
+        }),
+      });
+    }
+    const sheet = await api(`/messages/${messageId}/send-sheet/`);
+    state.activeSendMessageId = messageId;
+    state.activeSendUrl = sheet.deep_link || "";
+    const chLabel = CHANNEL_LABEL[sheet.channel] || "app";
+    $("#send-kicker").textContent = `Send via ${chLabel}`;
+    $("#send-title").textContent = "Did you send it?";
+    $("#send-hint").textContent = `Opening ${chLabel} does not send the message automatically. MyOneZ logs it as sent only when you confirm below.`;
+    $("#send-recipient").textContent = sheet.recipient || "";
+    $("#send-subject-block").classList.toggle("hidden", !sheet.subject);
+    $("#send-subject").textContent = sheet.subject || "";
+    $("#send-body").textContent = sheet.body || "";
+    $("#send-link").href = sheet.deep_link || "#";
+    $("#send-link").textContent = `Open ${chLabel}`;
+    openModal("send-modal");
+    if (sheet.deep_link) window.open(sheet.deep_link, "_blank", "noopener");
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+/* ======================== EVENT WIRING ======================== */
+function wireEvents() {
+  // Password eye toggles
+  document.addEventListener("click", (e) => {
+    const eye = e.target.closest("[data-toggle-pass]");
+    if (eye) {
+      const inp = $(`#${eye.dataset.togglePass}`);
+      if (inp) inp.type = inp.type === "password" ? "text" : "password";
+    }
+  });
+
+  // Auth mode switching
+  $("#auth-switch").addEventListener("click", () => setAuthMode(state.authMode === "login" ? "signup" : "login"));
+  $("#open-forgot-btn").addEventListener("click", () => {
+    $("#forgot-request-form").classList.remove("hidden");
+    $("#forgot-confirm-form").classList.add("hidden");
+    $("#forgot-dev-banner").classList.add("hidden");
+    showAuthView("forgot");
+  });
+  $("#forgot-back").addEventListener("click", () => showAuthView("main"));
+  $("#otp-back").addEventListener("click", () => showAuthView("main"));
+
+  // Login / Signup submit
+  $("#auth-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").textContent = "";
+    const fd = new FormData(e.target);
+    const email = (fd.get("email") || "").trim();
+    const password = fd.get("password") || "";
+    try {
+      let payload;
+      let endpoint;
+      if (state.authMode === "signup") {
+        const first = (fd.get("first_name") || "").trim();
+        const last = (fd.get("last_name") || "").trim();
+        const confirm = fd.get("password_confirm") || "";
+        if (!first) throw new Error("Enter your first name.");
+        if (password !== confirm) throw new Error("Passwords do not match.");
+        if (!$("#auth-terms").checked) throw new Error("Please agree to the Terms and Privacy Policy.");
+        endpoint = "/auth/register/";
+        payload = {
+          name: `${first} ${last}`.trim(),
+          email,
+          password,
+          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+        };
+      } else {
+        endpoint = "/auth/login/";
+        payload = { email, password };
+      }
+      state.otpPayloadCache = { endpoint, payload };
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) }, false);
+      if (res.otp_required) {
+        state.otpChallenge = res.challenge_id;
+        $("#otp-desc").textContent = res.detail || `We sent a 6-digit code to ${email}. It expires in 10 minutes.`;
+        const banner = $("#otp-dev-banner");
+        if (res.debug_code) {
+          banner.textContent = `Dev code: ${res.debug_code}`;
+          banner.classList.remove("hidden");
+        } else {
+          banner.classList.add("hidden");
+        }
+        $("#auth-otp").value = "";
+        showAuthView("otp");
+      } else {
+        state.user = res;
+        showApp();
+        await Promise.all([loadData(), loadEmailAccount()]);
+      }
+    } catch (err) {
+      $("#auth-error").textContent = err.message;
+    }
+  });
+
+  // OTP Verify & Resend
+  $("#otp-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").textContent = "";
+    try {
+      const user = await api(
+        "/auth/verify-otp/",
+        { method: "POST", body: JSON.stringify({ challenge_id: state.otpChallenge, code: $("#auth-otp").value.trim() }) },
+        false
+      );
+      state.user = user;
+      showApp();
+      await Promise.all([loadData(), loadEmailAccount()]);
+    } catch (err) {
+      $("#auth-error").textContent = err.message;
+    }
+  });
+
+  $("#otp-resend").addEventListener("click", async () => {
+    if (!state.otpPayloadCache) return;
+    try {
+      const res = await api(state.otpPayloadCache.endpoint, { method: "POST", body: JSON.stringify(state.otpPayloadCache.payload) }, false);
+      state.otpChallenge = res.challenge_id;
+      if (res.debug_code) {
+        $("#otp-dev-banner").textContent = `Dev code: ${res.debug_code}`;
+        $("#otp-dev-banner").classList.remove("hidden");
+      }
+      toast("New verification code sent");
+    } catch (err) {
+      $("#auth-error").textContent = err.message;
+    }
+  });
+
+  // Forgot password request & confirm
+  $("#forgot-request-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").textContent = "";
+    try {
+      const res = await api(
+        "/auth/password-reset/",
+        { method: "POST", body: JSON.stringify({ email: $("#forgot-email").value.trim() }) },
+        false
+      );
+      state.forgotChallenge = res.challenge_id;
+      $("#forgot-desc").textContent = res.detail || "Enter the 6-digit code and your new password.";
+      if (res.debug_code) {
+        $("#forgot-dev-banner").textContent = `Dev code: ${res.debug_code}`;
+        $("#forgot-dev-banner").classList.remove("hidden");
+      }
+      $("#forgot-request-form").classList.add("hidden");
+      $("#forgot-confirm-form").classList.remove("hidden");
+    } catch (err) {
+      $("#auth-error").textContent = err.message;
+    }
+  });
+
+  $("#forgot-confirm-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("#auth-error").textContent = "";
+    try {
+      await api(
+        "/auth/password-reset/confirm/",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            challenge_id: state.forgotChallenge,
+            code: $("#forgot-code").value.trim(),
+            new_password: $("#forgot-new-password").value,
+          }),
+        },
+        false
+      );
+      toast("Password updated. Please log in.");
+      showAuthView("main");
+      setAuthMode("login");
+    } catch (err) {
+      $("#auth-error").textContent = err.message;
+    }
+  });
+
+  // Navigation & Global Clicks
+  $$(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+  $$("[data-go]").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.go)));
+  $$("[data-close]").forEach((b) => b.addEventListener("click", closeModal));
+  $("#modal-backdrop").addEventListener("click", (e) => {
+    if (e.target.id === "modal-backdrop") closeModal();
+  });
+
+  // Notifications Bell
+  $("#notif-bell-btn").addEventListener("click", () => {
+    const el = $("#notifications-list");
+    el.innerHTML = state.notifications.length
+      ? state.notifications
+          .map(
+            (n) => `
+          <div class="notif-item">
+            <div>
+              <strong>${escapeHTML(n.title)}</strong>
+              <p class="muted" style="margin:3px 0 0;font-size:13px">${escapeHTML(n.body)}</p>
+            </div>
+            <button class="button primary small-btn" type="button" data-open-notif="${escapeHTML(n.id)}">Open</button>
+          </div>`
+          )
+          .join("")
+      : `<div class="empty">You are all caught up! No notifications right now.</div>`;
+    openModal("notifications-modal");
+  });
+
+  // Search & Filter tabs
+  $("#contact-search").addEventListener("input", renderContacts);
+  $("#draft-search").addEventListener("input", renderDrafts);
+  $$("#contact-filters .pill-tab").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.contactRel = b.dataset.rel;
+      $$("#contact-filters .pill-tab").forEach((x) => x.classList.toggle("active", x === b));
+      renderContacts();
+    })
+  );
+  $$("[data-draft-tab]").forEach((b) =>
+    b.addEventListener("click", () => {
+      state.draftTab = b.dataset.draftTab;
+      $$("[data-draft-tab]").forEach((x) => x.classList.toggle("active", x === b));
+      renderDrafts();
+    })
+  );
+
+  // Open modals
+  $("#add-contact-button").addEventListener("click", () => openContactModal(null));
+  $("#draft-button").addEventListener("click", () => openNewDraftModal(null));
+  $("#write-own-button").addEventListener("click", () => openWriteOwnModal(null));
+  $("[data-open-draft]").addEventListener("click", () => openNewDraftModal(null));
+
+  // Person pickers
+  setupPersonPicker("#draft-contact-search", "#draft-contact", "#draft-contact-list", (c) => loadDraftMemories(c.id));
+  setupPersonPicker("#own-contact-search", "#own-contact", "#own-contact-list", (c) => {
+    if (c.preferred_channel) $("#own-channel").value = c.preferred_channel;
+  });
+
+  // Draft topics
+  $$("[data-draft-reason]").forEach((b) => b.addEventListener("click", () => generateNewDraft(b.dataset.draftReason)));
+  $("#draft-other-go").addEventListener("click", () => {
+    const custom = $("#draft-other").value.trim();
+    if (!custom) return toast("Type a short direction first");
+    generateNewDraft("custom", custom);
+  });
+
+  // Review draft chips & actions
+  $$("#review-tone-chips .choice-chip").forEach((b) =>
+    b.addEventListener("click", () => {
+      $$("#review-tone-chips .choice-chip").forEach((x) => x.classList.toggle("active", x === b));
+    })
+  );
+  $$("#review-length-chips .choice-chip").forEach((b) =>
+    b.addEventListener("click", () => {
+      $$("#review-length-chips .choice-chip").forEach((x) => x.classList.toggle("active", x === b));
+    })
+  );
+
+  $("#regenerate-draft").addEventListener("click", async () => {
+    if (!state.activeDraft) return;
+    const tone = $("#review-tone-chips .choice-chip.active")?.dataset.tone || state.activeDraft.tone;
+    const length = $("#review-length-chips .choice-chip.active")?.dataset.length || state.activeDraft.length;
+    const custom_instruction = $("#review-instruction").value.trim();
+    try {
+      toast("Regenerating...");
+      await api(`/messages/${state.activeDraft.id}/`, {
+        method: "PATCH",
+        body: JSON.stringify({ tone, length, custom_instruction }),
+      });
+      const updated = await api(`/messages/${state.activeDraft.id}/regenerate/`, { method: "POST", body: JSON.stringify({ include_history: true }) });
+      state.activeDraft = updated;
+      $("#draft-body").value = updated.body;
+      await loadData();
+      toast("Draft regenerated");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#save-draft").addEventListener("click", async () => {
+    if (!state.activeDraft) return;
+    try {
+      await api(`/messages/${state.activeDraft.id}/`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          body: $("#draft-body").value,
+          channel: $("#message-channel").value,
+          custom_instruction: $("#review-instruction").value.trim(),
+        }),
+      });
+      await loadData();
+      toast("Draft saved");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#approve-draft").addEventListener("click", async () => {
+    if (!state.activeDraft) return;
+    try {
+      const updated = await api(`/messages/${state.activeDraft.id}/`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          body: $("#draft-body").value,
+          channel: $("#message-channel").value,
+          status: "approved",
+          send_in: Number($("#send-in").value) || 1,
+          send_unit: $("#send-unit").value,
+        }),
+      });
+      state.activeDraft = updated;
+      await loadData();
+      toast("Message scheduled");
+      closeModal();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#send-now-draft").addEventListener("click", async () => {
+    if (!state.activeDraft) return;
+    try {
+      await api(`/messages/${state.activeDraft.id}/`, {
+        method: "PATCH",
+        body: JSON.stringify({ body: $("#draft-body").value, channel: $("#message-channel").value }),
+      });
+      await loadData();
+      await openSendSheet(state.activeDraft.id, $("#message-channel").value);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#delete-open-draft").addEventListener("click", async () => {
+    if (!state.activeDraft) return;
+    try {
+      await api(`/messages/${state.activeDraft.id}/`, { method: "DELETE" });
+      await loadData();
+      closeModal();
+      toast("Draft deleted");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Write My Own submit & save draft
+  const createOwn = async (sendNow) => {
+    const contact = $("#own-contact").value;
+    const body = $("#own-body").value.trim();
+    const channel = $("#own-channel").value;
+    if (!contact) return toast("Select a contact first");
+    if (!body) return toast("Write a message first");
+    try {
+      const msg = await api("/messages/", {
+        method: "POST",
+        body: JSON.stringify({
+          contact,
+          purpose: "custom",
+          tone: state.prefs.defaultTone,
+          length: state.prefs.defaultLength,
+          custom_instruction: "manual",
+          body,
+          channel,
+        }),
+      });
+      await loadData();
+      if (sendNow) await openSendSheet(msg.id, channel);
+      else {
+        closeModal();
+        toast("Saved as draft");
+      }
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $("#write-own-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    createOwn(true);
+  });
+  $("#own-save-draft").addEventListener("click", () => createOwn(false));
+
+  // Send sheet copy & "Yes, mark as sent"
+  $("#copy-recipient").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("#send-recipient").textContent);
+    toast("Recipient copied");
+  });
+  $("#copy-subject").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("#send-subject").textContent);
+    toast("Subject copied");
+  });
+  $("#copy-message").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("#send-body").textContent);
+    toast("Message copied");
+  });
+  $("#confirm-mark-sent").addEventListener("click", async () => {
+    if (!state.activeSendMessageId) return;
+    try {
+      await api(`/messages/${state.activeSendMessageId}/mark-sent/`, { method: "POST" });
+      await loadData();
+      closeModal();
+      toast("Marked as sent!");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Contact form submit
+  $("#contact-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    if (!fd.get("photo")?.size) fd.delete("photo");
+    if (!fd.get("birthday")) fd.delete("birthday");
+    try {
+      const url = state.editingContactId ? `/contacts/${state.editingContactId}/` : "/contacts/";
+      const method = state.editingContactId ? "PATCH" : "POST";
+      const saved = await api(url, { method, body: fd });
+      if (!state.editingContactId) {
+        // Create default schedule for new contact
+        await api(`/contacts/${saved.id}/schedules/`, {
+          method: "POST",
+          body: JSON.stringify({
+            mode: "fixed",
+            interval_min_days: state.prefs.defaultRhythm,
+            interval_max_days: state.prefs.defaultRhythm,
+          }),
+        }).catch(() => {});
+      }
+      await loadData();
+      closeModal();
+      toast(state.editingContactId ? "Contact updated" : "Contact added");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Interaction form submit
+  $("#interaction-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const body = {
+        kind: fd.get("kind"),
+        channel: fd.get("channel") || "",
+        notes: fd.get("notes") || "",
+        use_for_drafting: fd.get("use_for_drafting") === "on",
+        occurred_at: new Date().toISOString(),
+      };
+      if (state.interactionTouchpointId) body.touchpoint = state.interactionTouchpointId;
+      await api(`/contacts/${state.interactionContactId}/interactions/`, { method: "POST", body: JSON.stringify(body) });
+      await loadData();
+      closeModal();
+      toast("Talk logged and schedule updated");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Schedule Move form submit
+  $("#schedule-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const iso = new Date($("#schedule-due").value).toISOString();
+      await api(`/touchpoints/${state.reschedulePointId}/reschedule/`, { method: "PATCH", body: JSON.stringify({ due_at: iso }) });
+      await loadData();
+      closeModal();
+      toast("Check-in moved");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Rhythm form submit
+  $("#rhythm-mode").addEventListener("change", () => {
+    $("#rhythm-max-wrap").classList.toggle("hidden", $("#rhythm-mode").value === "fixed");
+  });
+  $("#rhythm-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const mode = $("#rhythm-mode").value;
+    const minDays = Number($("#rhythm-min").value);
+    const maxDays = mode === "fixed" ? minDays : Math.max(minDays, Number($("#rhythm-max").value));
+    try {
+      const existing = await listAll(`/contacts/${state.rhythmContactId}/schedules/`);
+      if (existing[0]) {
+        await api(`/contacts/${state.rhythmContactId}/schedules/${existing[0].id}/`, {
+          method: "PATCH",
+          body: JSON.stringify({ mode, interval_min_days: minDays, interval_max_days: maxDays, status: "active" }),
+        });
+      } else {
+        await api(`/contacts/${state.rhythmContactId}/schedules/`, {
+          method: "POST",
+          body: JSON.stringify({ mode, interval_min_days: minDays, interval_max_days: maxDays }),
+        });
+      }
+      await loadData();
+      closeModal();
+      toast("Rhythm saved");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  // Settings: Profile edit, photo upload, Email drawer, Defaults, Logout
+  $("#toggle-profile-edit").addEventListener("click", () => $("#profile-form").classList.toggle("hidden"));
+  $("#profile-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      state.user = await api("/users/me/", {
+        method: "PATCH",
+        body: JSON.stringify({ name: $("#profile-name").value.trim(), timezone: $("#profile-timezone").value.trim() || "UTC" }),
+      });
+      paintUserChrome();
+      $("#profile-form").classList.add("hidden");
+      toast("Profile updated");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#user-photo").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("photo", file);
+    try {
+      state.user = await api("/users/me/", { method: "PATCH", body: fd });
+      paintUserChrome();
+      toast("Photo updated");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#toggle-email-settings").addEventListener("click", () => $("#email-form").classList.toggle("hidden"));
+  $("#email-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const payload = {
+      from_email: fd.get("from_email"),
+      host: fd.get("host"),
+      port: Number(fd.get("port")),
+      username: fd.get("username"),
+      security: fd.get("security"),
+    };
+    if (fd.get("password")) payload.password = fd.get("password");
+    try {
+      state.emailAccount = await api("/users/me/email/", { method: "PUT", body: JSON.stringify(payload) });
+      renderSettings();
+      toast("Email settings saved");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  $("#email-test").addEventListener("click", async () => {
+    try {
+      await api("/users/me/email/", { method: "POST" });
+      toast("Test email sent!");
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $("#logout-button").addEventListener("click", async () => {
+    await api("/auth/logout/", { method: "POST" }).catch(() => {});
+    endSession();
+  });
+
+  // Delegated dynamic clicks
+  document.addEventListener("click", async (e) => {
+    const t = e.target;
+
+    const openContact = t.closest("[data-open-contact]");
+    if (openContact) return openContactDetail(openContact.dataset.openContact);
+
+    const quickDraft = t.closest("[data-quick-draft]");
+    if (quickDraft) return openNewDraftModal(quickDraft.dataset.quickDraft);
+
+    const quickOwn = t.closest("[data-quick-own]");
+    if (quickOwn) return openWriteOwnModal(quickOwn.dataset.quickOwn);
+
+    const reviewDraft = t.closest("[data-review-draft]");
+    if (reviewDraft) return openReviewDraftModal(reviewDraft.dataset.reviewDraft);
+
+    const openSend = t.closest("[data-open-send]");
+    if (openSend) return openSendSheet(openSend.dataset.openSend);
+
+    const delDraft = t.closest("[data-del-draft]");
+    if (delDraft) {
+      await api(`/messages/${delDraft.dataset.delDraft}/`, { method: "DELETE" });
+      await loadData();
+      return toast("Message deleted");
+    }
+
+    const editContact = t.closest("[data-edit-contact]");
+    if (editContact) {
+      const c = state.contacts.find((x) => x.id === editContact.dataset.editContact);
+      if (c) openContactModal(c);
+      return;
+    }
+
+    const delContact = t.closest("[data-delete-contact]");
+    if (delContact) {
+      if (!confirm("Delete this contact and all their memories?")) return;
+      await api(`/contacts/${delContact.dataset.deleteContact}/`, { method: "DELETE" });
+      await loadData();
+      closeModal();
+      return toast("Contact deleted");
+    }
+
+    const openLog = t.closest("[data-open-log]");
+    if (openLog) {
+      state.interactionContactId = openLog.dataset.openLog;
+      state.interactionTouchpointId = null;
+      $("#interaction-form").reset();
+      return openModal("interaction-modal");
+    }
+
+    const logTp = t.closest("[data-log-tp]");
+    if (logTp) {
+      state.interactionContactId = logTp.dataset.tpContact;
+      state.interactionTouchpointId = logTp.dataset.logTp;
+      $("#interaction-form").reset();
+      return openModal("interaction-modal");
+    }
+
+    const openRhythm = t.closest("[data-open-rhythm]");
+    if (openRhythm) {
+      state.rhythmContactId = openRhythm.dataset.openRhythm;
+      const scheds = await listAll(`/contacts/${state.rhythmContactId}/schedules/`);
+      const s = scheds[0];
+      $("#rhythm-mode").value = s?.mode || "fixed";
+      $("#rhythm-min").value = s?.interval_min_days || state.prefs.defaultRhythm;
+      $("#rhythm-max").value = s?.interval_max_days || state.prefs.defaultRhythm;
+      $("#rhythm-max-wrap").classList.toggle("hidden", $("#rhythm-mode").value === "fixed");
+      return openModal("rhythm-modal");
+    }
+
+    const moveTp = t.closest("[data-move-tp]");
+    if (moveTp) {
+      state.reschedulePointId = moveTp.dataset.moveTp;
+      const d = new Date(moveTp.dataset.tpDue || Date.now() + 86400000);
+      d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+      $("#schedule-due").value = d.toISOString().slice(0, 16);
+      return openModal("schedule-modal");
+    }
+
+    const snoozeTp = t.closest("[data-snooze-tp]");
+    if (snoozeTp) {
+      const tomorrow = new Date(Date.now() + 86400000).toISOString();
+      await api(`/touchpoints/${snoozeTp.dataset.snoozeTp}/transition/`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "snoozed", due_at: tomorrow }),
+      });
+      await loadData();
+      return toast("Snoozed 1 day");
+    }
+
+    const skipTp = t.closest("[data-skip-tp]");
+    if (skipTp) {
+      await api(`/touchpoints/${skipTp.dataset.skipTp}/transition/`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "skipped" }),
+      });
+      await loadData();
+      return toast("Check-in skipped");
+    }
+
+    const toggleMem = t.closest("[data-toggle-mem]");
+    if (toggleMem && state.detailContactId) {
+      await api(`/contacts/${state.detailContactId}/memories/${toggleMem.dataset.toggleMem}/`, {
+        method: "PATCH",
+        body: JSON.stringify({ allow_drafting: toggleMem.dataset.memAllow === "1" }),
+      });
+      return openContactDetail(state.detailContactId);
+    }
+
+    const delMem = t.closest("[data-del-mem]");
+    if (delMem && state.detailContactId) {
+      await api(`/contacts/${state.detailContactId}/memories/${delMem.dataset.delMem}/`, { method: "DELETE" });
+      return openContactDetail(state.detailContactId);
+    }
+
+    const delInt = t.closest("[data-del-int]");
+    if (delInt && state.detailContactId) {
+      await api(`/contacts/${state.detailContactId}/interactions/${delInt.dataset.delInt}/`, { method: "DELETE" });
+      await loadData();
+      return openContactDetail(state.detailContactId);
+    }
+
+    const setDefCh = t.closest("[data-set-default-channel]");
+    if (setDefCh) {
+      state.prefs.defaultChannel = setDefCh.dataset.setDefaultChannel;
+      savePrefs();
+      renderSettings();
+      return toast(`Default channel set to ${CHANNEL_LABEL[state.prefs.defaultChannel]}`);
+    }
+
+    const defTone = t.closest("[data-def-tone]");
+    if (defTone) {
+      state.prefs.defaultTone = defTone.dataset.defTone;
+      savePrefs();
+      renderSettings();
+      return;
+    }
+
+    const defLen = t.closest("[data-def-length]");
+    if (defLen) {
+      state.prefs.defaultLength = defLen.dataset.defLength;
+      savePrefs();
+      renderSettings();
+      return;
+    }
+
+    const defRhy = t.closest("[data-def-rhythm]");
+    if (defRhy) {
+      state.prefs.defaultRhythm = Number(defRhy.dataset.defRhythm);
+      savePrefs();
+      renderSettings();
+      return;
+    }
+
+    const openNotif = t.closest("[data-open-notif]");
+    if (openNotif) {
+      const n = state.notifications.find((x) => x.id === openNotif.dataset.openNotif);
+      if (!n) return;
+      await api(`/notifications/${n.id}/open/`, { method: "POST" }).catch(() => {});
+      closeModal();
+      await loadData();
+      if (n.message_id) return openReviewDraftModal(n.message_id);
+      if (n.contact_id) return openContactDetail(n.contact_id);
+    }
+  });
+}
+
+/* ======================== BOOT ======================== */
+async function boot() {
+  wireEvents();
   try {
     state.user = await api("/users/me/");
     showApp();
-    await loadData();
-  } catch (_) {
+    await Promise.all([loadData(), loadEmailAccount()]);
+  } catch {
     showAuth();
   }
-})();
+}
+
+document.addEventListener("DOMContentLoaded", boot);
